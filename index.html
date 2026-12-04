@@ -360,6 +360,25 @@
     };
 
     let firebaseDb = null;
+    const CLIENT_DEVICE_ID = (() => {
+      try {
+        let id = localStorage.getItem('chy_travel_device_id_v1');
+        if (!id) {
+          id = 'dev-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 8);
+          localStorage.setItem('chy_travel_device_id_v1', id);
+        }
+        return id;
+      } catch (e) {
+        return 'dev-' + Math.random().toString(36).slice(2, 10);
+      }
+    })();
+
+    let localRevision = Date.now();
+    let isApplyingRemoteSnapshot = false;
+    let activeTripUnsubscribe = null;
+    let tripsCollectionUnsubscribe = null;
+    let subscribedTripId = null;
+
     try {
       if (typeof firebase !== 'undefined') {
         const fbApp = firebase.initializeApp(firebaseConfig);
@@ -368,7 +387,7 @@
         }
         if (firebase.firestore) {
           firebaseDb = firebase.firestore();
-          updateSyncBadge('雲端已連線', 'text-emerald-600');
+          updateSyncBadge('🟢 多裝置即時同步中', 'text-emerald-600');
         }
       }
     } catch (err) {
@@ -475,6 +494,318 @@
       } catch (err) {
         // Offline safe
       }
+    }
+
+    /*************************************************************************
+     * UTILITY & FORMATTING HELPERS
+     *************************************************************************/
+    function escapeHtml(str) {
+      return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+    }
+
+    function showToast(message, type = 'info') {
+      const container = document.getElementById('toastContainer');
+      if (!container) return;
+      const colorMap = {
+        success: 'bg-emerald-600 text-white border-emerald-700',
+        error: 'bg-rose-600 text-white border-rose-700',
+        info: 'bg-[#4A3B32] text-white border-[#2F241E]'
+      };
+      const el = document.createElement('div');
+      el.className = `pointer-events-auto border-2 rounded-2xl px-3.5 py-2 text-xs font-extrabold shadow-lg transition-all ${colorMap[type] || colorMap.info}`;
+      el.textContent = message;
+      container.appendChild(el);
+      setTimeout(() => {
+        el.style.opacity = '0';
+        el.style.transform = 'translateY(-6px)';
+        setTimeout(() => el.remove(), 220);
+      }, 2400);
+    }
+
+    function openModal(html) {
+      const overlay = document.getElementById('modalOverlay');
+      const content = document.getElementById('modalContent');
+      if (!overlay || !content) return;
+      content.innerHTML = html;
+      overlay.classList.remove('hidden');
+      overlay.classList.add('flex');
+    }
+
+    function closeModal() {
+      const overlay = document.getElementById('modalOverlay');
+      const content = document.getElementById('modalContent');
+      if (!overlay) return;
+      overlay.classList.add('hidden');
+      overlay.classList.remove('flex');
+      if (content) content.innerHTML = '';
+    }
+
+    let currentLightboxZoom = 1;
+    function openLightbox(src, title = '路線圖預覽') {
+      const overlay = document.getElementById('lightboxOverlay');
+      const img = document.getElementById('lightboxImg');
+      const titleEl = document.getElementById('lightboxTitle');
+      if (!overlay || !img) return;
+      currentLightboxZoom = 1;
+      img.src = src;
+      img.style.transform = 'scale(1)';
+      if (titleEl) titleEl.textContent = title;
+      overlay.classList.remove('hidden');
+      overlay.classList.add('flex');
+    }
+
+    function closeLightbox() {
+      const overlay = document.getElementById('lightboxOverlay');
+      if (!overlay) return;
+      overlay.classList.add('hidden');
+      overlay.classList.remove('flex');
+    }
+
+    function adjustLightboxZoom(delta) {
+      const img = document.getElementById('lightboxImg');
+      if (!img) return;
+      currentLightboxZoom = Math.max(0.5, Math.min(4, Number((currentLightboxZoom + delta).toFixed(2))));
+      img.style.transform = `scale(${currentLightboxZoom})`;
+    }
+
+    function resetLightboxZoom() {
+      const img = document.getElementById('lightboxImg');
+      if (!img) return;
+      currentLightboxZoom = 1;
+      img.style.transform = 'scale(1)';
+    }
+
+    function parseTimeToMinutes(timeStr) {
+      if (!timeStr || typeof timeStr !== 'string') return null;
+      const m = timeStr.trim().match(/^(\d{1,2}):(\d{2})$/);
+      if (!m) return null;
+      const h = Number(m[1]);
+      const min = Number(m[2]);
+      if (Number.isNaN(h) || Number.isNaN(min) || h < 0 || h > 24 || min < 0 || min >= 60) return null;
+      return h * 60 + min;
+    }
+
+    function formatMinutesToTime(totalMins) {
+      const clamped = Math.max(0, Math.min(1440, Math.round(totalMins)));
+      if (clamped === 1440) return '24:00';
+      const h = Math.floor(clamped / 60);
+      const m = clamped % 60;
+      return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+    }
+
+    function formatDurationZh(mins) {
+      const m = Math.max(0, Math.round(mins));
+      if (m < 60) return `${m} 分鐘`;
+      const h = Math.floor(m / 60);
+      const rem = m % 60;
+      return rem > 0 ? `${h} 小時 ${rem} 分鐘` : `${h} 小時`;
+    }
+
+    function addDaysToDateStr(dateStr, deltaDays) {
+      if (!dateStr) return '2026-12-21';
+      const parts = dateStr.split('-').map(Number);
+      if (parts.length !== 3 || parts.some(Number.isNaN)) return dateStr;
+      const dt = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2] + Number(deltaDays || 0)));
+      return dt.toISOString().slice(0, 10);
+    }
+
+    function calcDaysInclusive(startStr, endStr) {
+      if (!startStr) return 1;
+      if (!endStr || endStr < startStr) return 1;
+      const sParts = startStr.split('-').map(Number);
+      const eParts = endStr.split('-').map(Number);
+      const sUtc = Date.UTC(sParts[0], sParts[1] - 1, sParts[2]);
+      const eUtc = Date.UTC(eParts[0], eParts[1] - 1, eParts[2]);
+      const diff = Math.round((eUtc - sUtc) / 86400000) + 1;
+      return Math.max(1, diff);
+    }
+
+    function getWeekdayZh(dateStr) {
+      if (!dateStr) return '';
+      const parts = dateStr.split('-').map(Number);
+      if (parts.length !== 3 || parts.some(Number.isNaN)) return '';
+      const dt = new Date(Date.UTC(parts[0], parts[1] - 1, parts[2]));
+      const names = ['週日', '週一', '週二', '週三', '週四', '週五', '週六'];
+      return names[dt.getUTCDay()] || '';
+    }
+
+    function getAllAvailableDates(trip) {
+      const set = new Set();
+      const start = trip?.meta?.startDate || '2026-12-21';
+      const end = trip?.meta?.endDate || start;
+      const count = Math.min(90, calcDaysInclusive(start, end));
+      for (let i = 0; i < count; i++) {
+        set.add(addDaysToDateStr(start, i));
+      }
+      (trip?.ui?.customDates || []).forEach(d => { if (d) set.add(d); });
+      (trip?.items || []).forEach(it => { if (it.日期) set.add(it.日期); });
+      (trip?.ui?.removedDates || []).forEach(d => set.delete(d));
+      const sorted = Array.from(set).sort();
+      return sorted.length > 0 ? sorted : [start];
+    }
+
+    function getEffectiveTripCurrency(trip) {
+      const m = trip?.meta || {};
+      if (m.destCurrency === 'OTHER') {
+        return (m.customCurrencyCode || 'OTHER').trim().toUpperCase() || 'OTHER';
+      }
+      return (m.destCurrency || 'JPY').trim().toUpperCase();
+    }
+
+    function getRateToHKD(currencyCode, trip, explicitRate = null) {
+      if (explicitRate !== null && explicitRate !== undefined && Number(explicitRate) > 0) {
+        return Number(explicitRate);
+      }
+      const code = (currencyCode || 'HKD').trim().toUpperCase();
+      if (code === 'HKD') return 1.0;
+      const effTripCur = getEffectiveTripCurrency(trip);
+      if (code === effTripCur && Number(trip?.meta?.exchangeRateToHKD) > 0) {
+        return Number(trip.meta.exchangeRateToHKD);
+      }
+      const extraDest = (trip?.meta?.extraDestinations || []).find(ed => {
+        const edCode = (ed.currency === 'OTHER' ? ed.customCurrencyCode : ed.currency || '').trim().toUpperCase();
+        return edCode === code && Number(ed.rateToHKD) > 0;
+      });
+      if (extraDest) return Number(extraDest.rateToHKD);
+      if (trip?.meta?.customRatesMap && Number(trip.meta.customRatesMap[code]) > 0) {
+        return Number(trip.meta.customRatesMap[code]);
+      }
+      if (trip?.meta?.allRatesToHKD && Number(trip.meta.allRatesToHKD[code]) > 0) {
+        return Number(trip.meta.allRatesToHKD[code]);
+      }
+      return CURRENCY_RATES_TO_HKD[code] || 1.0;
+    }
+
+    function calcItemPlannedTotal(it, trip) {
+      if (it.customTotalFee !== '' && it.customTotalFee !== undefined && !Number.isNaN(Number(it.customTotalFee))) {
+        return Number(it.customTotalFee);
+      }
+      const m = trip?.meta || {};
+      const adults = it.adultCountOverride !== '' && it.adultCountOverride !== undefined ? Number(it.adultCountOverride) : (Number(m.adultCount) || 0);
+      const children = it.childCountOverride !== '' && it.childCountOverride !== undefined ? Number(it.childCountOverride) : (Number(m.childCount) || 0);
+      const toddlers = it.toddlerCountOverride !== '' && it.toddlerCountOverride !== undefined ? Number(it.toddlerCountOverride) : (Number(m.toddlerCount) || 0);
+      const seniors = it.seniorCountOverride !== '' && it.seniorCountOverride !== undefined ? Number(it.seniorCountOverride) : (Number(m.seniorCount) || 0);
+
+      const pAdult = Number(it.大人單價) || 0;
+      const pChild = Number(it.小童單價) || 0;
+      const pToddler = Number(it.幼童單價) || 0;
+      const pSenior = Number(it.長者單價) || 0;
+
+      return adults * pAdult + children * pChild + toddlers * pToddler + seniors * pSenior;
+    }
+
+    function getKnownRegionsList(trip) {
+      const set = new Set();
+      (trip?.items || []).forEach(it => {
+        const r = (it.地區 || '').trim();
+        if (r && r !== '未分類地區') set.add(r);
+      });
+      (trip?.references || []).forEach(ref => {
+        const r = (ref.地區 || '').trim();
+        if (r && r !== '未分類地區') set.add(r);
+      });
+      return Array.from(set);
+    }
+
+    function openQuickCurrencyConverterModal() {
+      const trip = getCurrentTrip();
+      const effCur = getEffectiveTripCurrency(trip);
+      const defaultRate = getRateToHKD(effCur, trip);
+
+      const html = `
+        <div class="space-y-3 text-xs">
+          <div class="flex items-center justify-between border-b border-[#EADBC8] pb-2">
+            <h3 class="text-sm font-extrabold text-[#4A3B32]">💱 快速貨幣換算器</h3>
+            <button onclick="closeModal()" class="text-[#7D685A] p-1"><i class="fa-solid fa-xmark text-lg"></i></button>
+          </div>
+          <div class="grid grid-cols-2 gap-2">
+            <div>
+              <label class="font-bold block mb-1">來源貨幣</label>
+              <select id="qcFromCur" onchange="recalcQuickConverter()" class="w-full bg-white border border-[#DECBB3] rounded-xl px-2.5 py-1.5 font-extrabold">
+                ${buildConverterCurrencyOptionsHtml(effCur, trip)}
+              </select>
+            </div>
+            <div>
+              <label class="font-bold block mb-1">輸入金額</label>
+              <input id="qcAmount" type="number" step="any" value="1000" oninput="recalcQuickConverter()"
+                     class="w-full bg-white border border-[#DECBB3] rounded-xl px-2.5 py-1.5 font-extrabold text-right" />
+            </div>
+          </div>
+          <div class="bg-[#FFF9EB] border border-[#F3D19E] rounded-2xl p-3 space-y-1.5">
+            <div class="flex items-center justify-between">
+              <span class="font-bold text-[#6E4E1E]">匯率 (1 來源單位 = ? HKD)</span>
+              <input id="qcRate" type="number" step="0.0001" value="${defaultRate}" oninput="recalcQuickConverter()"
+                     class="w-24 bg-white border border-[#DECBB3] rounded-lg px-2 py-1 font-extrabold text-right" />
+            </div>
+            <div id="qcResultText" class="text-sm font-extrabold text-[#BE185D] pt-1 border-t border-dashed border-[#F3D19E]">
+              ≈ HK$ ${(1000 * defaultRate).toLocaleString(undefined, { maximumFractionDigits: 2 })}
+            </div>
+          </div>
+        </div>
+      `;
+      openModal(html);
+    }
+
+    function recalcQuickConverter() {
+      const trip = getCurrentTrip();
+      const fromCur = document.getElementById('qcFromCur')?.value || 'JPY';
+      const amt = Number(document.getElementById('qcAmount')?.value) || 0;
+      const rateInp = document.getElementById('qcRate');
+      if (event && event.target && event.target.id === 'qcFromCur' && rateInp) {
+        rateInp.value = getRateToHKD(fromCur, trip);
+      }
+      const rate = Number(rateInp?.value) || 0;
+      const resEl = document.getElementById('qcResultText');
+      if (resEl) {
+        resEl.textContent = `${amt.toLocaleString()} ${fromCur} ≈ HK$ ${(amt * rate).toLocaleString(undefined, { maximumFractionDigits: 2 })}`;
+      }
+    }
+
+    async function refreshTodayExchangeRate() {
+      const trip = getCurrentTrip();
+      const effCur = getEffectiveTripCurrency(trip);
+      if (effCur === 'HKD') {
+        trip.meta.exchangeRateToHKD = 1.0;
+        trip.meta.rateLockedDate = formatNowDateTimeStr();
+        persistState();
+        renderCurrentPage();
+        return showToast('HKD 對 HKD 匯率為 1.0', 'success');
+      }
+
+      showToast(`正在更新 ${effCur} 實時匯率...`);
+      try {
+        const resp = await fetch(`https://open.er-api.com/v6/latest/${encodeURIComponent(effCur)}`);
+        if (resp.ok) {
+          const data = await resp.json();
+          const hkdRate = data?.rates?.HKD;
+          if (hkdRate && Number(hkdRate) > 0) {
+            pushUndoSnapshot();
+            const rounded = Number(Number(hkdRate).toFixed(4));
+            trip.meta.exchangeRateToHKD = rounded;
+            trip.meta.rateLockedDate = formatNowDateTimeStr();
+            if (!trip.meta.allRatesToHKD) trip.meta.allRatesToHKD = { ...CURRENCY_RATES_TO_HKD };
+            trip.meta.allRatesToHKD[effCur] = rounded;
+            persistState();
+            renderCurrentPage();
+            return showToast(`已更新 1 ${effCur} = ${rounded} HKD (${trip.meta.rateLockedDate})`, 'success');
+          }
+        }
+      } catch (e) {
+        // Fallback if network restricted
+      }
+
+      pushUndoSnapshot();
+      const fallbackRate = CURRENCY_RATES_TO_HKD[effCur] || trip.meta.exchangeRateToHKD || 1.0;
+      trip.meta.exchangeRateToHKD = fallbackRate;
+      trip.meta.rateLockedDate = formatNowDateTimeStr();
+      persistState();
+      renderCurrentPage();
+      showToast(`已套用參考匯率 1 ${effCur} = ${fallbackRate} HKD`, 'info');
     }
 
     /*************************************************************************
@@ -1159,7 +1490,6 @@
     let isLocalDirty = false;
     let lastLocalEditAt = 0;
     let localUpdatedAt = 0;
-    let activeTripUnsubscribe = null;
     let listeningTripId = null;
 
     function markLocalDirty() {
@@ -1282,12 +1612,13 @@
 
     let syncTimer = null;
     async function persistState(recordHistory = false) {
+      if (isApplyingRemoteSnapshot) return;
+
       const currentTripsHash = JSON.stringify(appState.trips);
       const hasDataChanged = lastCommittedTripsHash !== '' && currentTripsHash !== lastCommittedTripsHash;
       lastCommittedTripsHash = currentTripsHash;
 
       if (hasDataChanged) {
-        markLocalDirty();
         trackItineraryEditAndAutoIncrement();
       }
 
@@ -1306,32 +1637,212 @@
 
       if (firebaseDb) {
         clearTimeout(syncTimer);
-        // 縮短雲端同步防抖時間：由 1200ms 縮短至 300ms，讓手打行程幾乎即時寫入 Firestore
-        syncTimer = setTimeout(() => {
-          updateSyncBadge('同步中...', 'text-amber-500');
-          const trip = getCurrentTrip();
-          const cleanTrip = JSON.parse(JSON.stringify(trip));
-          cleanTrip.passes.forEach(p => { if (p.image && p.image.length > 150000) p.image = ''; });
-          cleanTrip.networkMaps.forEach(m => { if (m.image && m.image.length > 150000) m.image = ''; });
+        syncTimer = setTimeout(async () => {
+          try {
+            updateSyncBadge('⚡ 即時寫入雲端...', 'text-amber-500');
+            const trip = getCurrentTrip();
+            ensureTripRealtimeListener(trip.id);
 
-          const pushTimestamp = Date.now();
-          localUpdatedAt = Math.max(localUpdatedAt, pushTimestamp);
+            const cleanTrip = JSON.parse(JSON.stringify(trip));
+            let strippedLargeMedia = false;
+            (cleanTrip.passes || []).forEach(p => {
+              if (p.image && p.image.length > 720000) {
+                p.image = '';
+                strippedLargeMedia = true;
+              }
+            });
+            (cleanTrip.networkMaps || []).forEach(m => {
+              if (m.image && m.image.length > 720000) {
+                m.image = '';
+                strippedLargeMedia = true;
+              }
+            });
 
-          firebaseDb.collection('travel_notebooks').doc(trip.id).set({
-            tripData: cleanTrip,
-            localUpdatedAt: localUpdatedAt,
-            updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-          }, { merge: true }).then(() => {
-            // 待本地成功推送到雲端（.then() 完成）後才解除本地寫入狀態鎖
-            isLocalDirty = false;
-            updateSyncBadge('雲端已同步', 'text-emerald-600');
-          }).catch(() => {
-            isLocalDirty = false;
+            localRevision = Math.max(localRevision + 1, Date.now());
+            await firebaseDb.collection('travel_notebooks').doc(trip.id).set({
+              tripData: cleanTrip,
+              updatedByDevice: CLIENT_DEVICE_ID,
+              revision: localRevision,
+              updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+            }, { merge: true });
+
+            if (strippedLargeMedia) {
+              updateSyncBadge('⚠️ 部分大圖僅存本機', 'text-amber-600');
+            } else {
+              updateSyncBadge('🟢 多裝置已即時同步', 'text-emerald-600');
+            }
+          } catch (fbErr) {
+            console.warn('Firestore immediate sync error:', fbErr);
             updateSyncBadge('本機離線已存', 'text-sky-600');
+          }
+        }, 220);
+      }
+    }
+
+    function applyRemoteTripUpdate(tripId, remoteTripData, remoteRev) {
+      if (!remoteTripData || !tripId) return;
+      isApplyingRemoteSnapshot = true;
+      try {
+        ensureTripDataDefaults(remoteTripData);
+        const existingLocal = appState.trips[tripId];
+        if (existingLocal) {
+          // 保留本機目前的搜尋字詞與面板展開狀態，避免干擾目前裝置操作
+          remoteTripData.ui = {
+            ...remoteTripData.ui,
+            selectedDate: existingLocal.ui?.selectedDate || remoteTripData.ui?.selectedDate,
+            actualSelectedDate: existingLocal.ui?.actualSelectedDate || remoteTripData.ui?.actualSelectedDate,
+            page2SearchQuery: existingLocal.ui?.page2SearchQuery || '',
+            transitSearchQuery: existingLocal.ui?.transitSearchQuery || '',
+            showBasicSetupPanel: existingLocal.ui?.showBasicSetupPanel,
+            showCategoryCharts: existingLocal.ui?.showCategoryCharts,
+            showExpenseDetailsPanel: existingLocal.ui?.showExpenseDetailsPanel
+          };
+          // 若遠端因單文件大小限制略過過大圖片，保留本機已快取的圖片
+          (remoteTripData.passes || []).forEach(rp => {
+            if (!rp.image) {
+              const lp = (existingLocal.passes || []).find(x => x.id === rp.id);
+              if (lp && lp.image) rp.image = lp.image;
+            }
           });
-        }, 300);
-      } else {
-        isLocalDirty = false;
+          (remoteTripData.networkMaps || []).forEach(rm => {
+            if (!rm.image) {
+              const lm = (existingLocal.networkMaps || []).find(x => x.id === rm.id);
+              if (lm && lm.image) rm.image = lm.image;
+            }
+          });
+        }
+
+        appState.trips[tripId] = remoteTripData;
+        if (remoteRev && remoteRev > localRevision) {
+          localRevision = remoteRev;
+        }
+        lastCommittedTripsHash = JSON.stringify(appState.trips);
+        idbSet('mainAppState', appState).catch(() => {});
+
+        if (tripId === appState.activeTripId) {
+          const modalOpen = !document.getElementById('modalOverlay')?.classList.contains('hidden');
+          const activeTag = document.activeElement?.tagName;
+          const isTyping = activeTag === 'INPUT' || activeTag === 'TEXTAREA' || activeTag === 'SELECT';
+
+          if (!modalOpen && !isTyping) {
+            renderCurrentPage();
+          } else {
+            const titleEl = document.getElementById('headerTripTitle');
+            if (titleEl) titleEl.textContent = remoteTripData.meta.planName;
+          }
+          updateSyncBadge('🔄 已同步他機更新', 'text-sky-600');
+          showToast('🔄 已即時同步其他裝置的最新行程更新！', 'info');
+        }
+      } finally {
+        isApplyingRemoteSnapshot = false;
+      }
+    }
+
+    function ensureTripRealtimeListener(tripId) {
+      if (!firebaseDb || !tripId) return;
+      if (subscribedTripId === tripId && activeTripUnsubscribe) return;
+
+      if (activeTripUnsubscribe) {
+        try { activeTripUnsubscribe(); } catch (e) {}
+        activeTripUnsubscribe = null;
+      }
+      subscribedTripId = tripId;
+
+      activeTripUnsubscribe = firebaseDb
+        .collection('travel_notebooks')
+        .doc(tripId)
+        .onSnapshot({ includeMetadataChanges: false }, (docSnap) => {
+          if (!docSnap.exists) return;
+          const data = docSnap.data() || {};
+          if (!data.tripData) return;
+
+          const senderDevice = data.updatedByDevice || '';
+          const remoteRev = Number(data.revision || 0);
+
+          if (senderDevice === CLIENT_DEVICE_ID && remoteRev <= localRevision) {
+            return;
+          }
+          applyRemoteTripUpdate(tripId, data.tripData, remoteRev);
+        }, (err) => {
+          console.warn('Firestore active trip snapshot error:', err);
+          updateSyncBadge('雲端重連中...', 'text-amber-500');
+        });
+    }
+
+    function initAllTripsCollectionListener() {
+      if (!firebaseDb || tripsCollectionUnsubscribe) return;
+      tripsCollectionUnsubscribe = firebaseDb
+        .collection('travel_notebooks')
+        .onSnapshot({ includeMetadataChanges: false }, (querySnap) => {
+          let listChanged = false;
+          querySnap.docChanges().forEach(change => {
+            const docId = change.doc.id;
+            const data = change.doc.data() || {};
+            if (change.type === 'removed') {
+              if (appState.trips[docId] && Object.keys(appState.trips).length > 1) {
+                delete appState.trips[docId];
+                listChanged = true;
+              }
+            } else if (data.tripData) {
+              const senderDevice = data.updatedByDevice || '';
+              const remoteRev = Number(data.revision || 0);
+              if (senderDevice === CLIENT_DEVICE_ID && remoteRev <= localRevision) return;
+              if (docId === appState.activeTripId) {
+                // 目前使用中的行程由專屬 doc listener 處理
+                return;
+              }
+              ensureTripDataDefaults(data.tripData);
+              appState.trips[docId] = data.tripData;
+              listChanged = true;
+            }
+          });
+          if (listChanged) {
+            lastCommittedTripsHash = JSON.stringify(appState.trips);
+            idbSet('mainAppState', appState).catch(() => {});
+          }
+        }, (err) => {
+          console.warn('Firestore collection listener warning:', err);
+        });
+    }
+
+    async function initApp() {
+      loadFirebaseUsageCounter();
+      try {
+        const saved = await idbGet('mainAppState');
+        if (saved && saved.trips && Object.keys(saved.trips).length > 0) {
+          appState = saved;
+          Object.values(appState.trips).forEach(ensureTripDataDefaults);
+        } else {
+          const defaultTrip = createTripObject('trip-default-2026');
+          appState.trips[defaultTrip.id] = defaultTrip;
+          appState.activeTripId = defaultTrip.id;
+          await idbSet('mainAppState', appState);
+        }
+      } catch (e) {
+        const defaultTrip = createTripObject('trip-default-2026');
+        appState.trips[defaultTrip.id] = defaultTrip;
+        appState.activeTripId = defaultTrip.id;
+      }
+      lastCommittedTripsHash = JSON.stringify(appState.trips);
+      updateUndoRedoUI();
+      // 每次開啟都預設是觀看第一分頁時間表
+      appState.currentPage = 1;
+      switchPage(1);
+
+      if (firebaseDb) {
+        const curTrip = getCurrentTrip();
+        ensureTripRealtimeListener(curTrip.id);
+        initAllTripsCollectionListener();
+        // 首次啟動若雲端已有更新版本，立即拉取一次對齊
+        try {
+          const snap = await firebaseDb.collection('travel_notebooks').doc(curTrip.id).get();
+          if (snap.exists) {
+            const d = snap.data() || {};
+            if (d.tripData && d.updatedByDevice && d.updatedByDevice !== CLIENT_DEVICE_ID) {
+              applyRemoteTripUpdate(curTrip.id, d.tripData, Number(d.revision || 0));
+            }
+          }
+        } catch (e) {}
       }
     }
 
@@ -1359,435 +1870,21 @@
       // 每次開啟都預設是觀看第一分頁時間表
       appState.currentPage = 1;
       switchPage(1);
-    }
 
-    /*************************************************************************
-     * 7. UTILITY FUNCTIONS (DATES, TIMES, CURRENCY, TOAST, MODAL)
-     *************************************************************************/
-    function showToast(msg, type = 'info') {
-      const container = document.getElementById('toastContainer');
-      const div = document.createElement('div');
-      const colors = type === 'error'
-        ? 'bg-rose-600 text-white border-rose-700'
-        : type === 'success'
-          ? 'bg-emerald-600 text-white border-emerald-700'
-          : 'bg-[#4A3B32] text-[#FFFDF9] border-[#7D685A]';
-      div.className = `${colors} border px-4 py-2.5 rounded-2xl shadow-lg text-xs font-bold text-center transition-all duration-300`;
-      div.textContent = msg;
-      container.appendChild(div);
-      setTimeout(() => {
-        div.style.opacity = '0';
-        div.style.transform = 'translateY(-8px)';
-        setTimeout(() => div.remove(), 300);
-      }, 2600);
-    }
-
-    function openModal(html) {
-      const overlay = document.getElementById('modalOverlay');
-      const content = document.getElementById('modalContent');
-      content.innerHTML = html;
-      overlay.classList.remove('hidden');
-      overlay.classList.add('flex');
-    }
-
-    function closeModal() {
-      const overlay = document.getElementById('modalOverlay');
-      overlay.classList.add('hidden');
-      overlay.classList.remove('flex');
-    }
-
-    document.getElementById('modalOverlay').addEventListener('click', (e) => {
-      if (e.target.id === 'modalOverlay') closeModal();
-    });
-
-    let lightboxScale = 1;
-    function openLightbox(src, title = '路線圖預覽') {
-      if (!src) return showToast('尚無圖片可預覽', 'error');
-      lightboxScale = 1;
-      const img = document.getElementById('lightboxImg');
-      img.src = src;
-      img.style.transform = 'scale(1)';
-      document.getElementById('lightboxTitle').textContent = title;
-      const ov = document.getElementById('lightboxOverlay');
-      ov.classList.remove('hidden');
-      ov.classList.add('flex');
-    }
-
-    function adjustLightboxZoom(delta) {
-      lightboxScale = Math.min(4, Math.max(0.5, lightboxScale + delta));
-      document.getElementById('lightboxImg').style.transform = `scale(${lightboxScale})`;
-    }
-
-    function resetLightboxZoom() {
-      lightboxScale = 1;
-      document.getElementById('lightboxImg').style.transform = `scale(1)`;
-    }
-
-    function closeLightbox() {
-      const ov = document.getElementById('lightboxOverlay');
-      ov.classList.add('hidden');
-      ov.classList.remove('flex');
-    }
-
-    function calcDaysInclusive(startStr, endStr) {
-      if (!startStr || !endStr) return 1;
-      const s = new Date(startStr + 'T00:00:00');
-      const e = new Date(endStr + 'T00:00:00');
-      const diff = Math.round((e - s) / 86400000) + 1;
-      return diff > 0 ? diff : 1;
-    }
-
-    function addDaysToDateStr(dateStr, days) {
-      const d = new Date(dateStr + 'T00:00:00');
-      d.setDate(d.getDate() + days);
-      const y = d.getFullYear();
-      const m = String(d.getMonth() + 1).padStart(2, '0');
-      const day = String(d.getDate()).padStart(2, '0');
-      return `${y}-${m}-${day}`;
-    }
-
-    function getWeekdayZh(dateStr) {
-      if (!dateStr) return '';
-      const days = ['日', '一', '二', '三', '四', '五', '六'];
-      const d = new Date(dateStr + 'T00:00:00');
-      return isNaN(d.getTime()) ? '' : `週${days[d.getDay()]}`;
-    }
-
-    function parseTimeToMinutes(timeStr) {
-      if (!timeStr || !timeStr.includes(':')) return null;
-      const [h, m] = timeStr.split(':').map(Number);
-      if (isNaN(h) || isNaN(m)) return null;
-      return h * 60 + m;
-    }
-
-    function formatMinutesToTime(mins) {
-      const wrapped = ((mins % 1440) + 1440) % 1440;
-      const h = String(Math.floor(wrapped / 60)).padStart(2, '0');
-      const m = String(wrapped % 60).padStart(2, '0');
-      return `${h}:${m}`;
-    }
-
-    function formatDurationZh(mins) {
-      if (mins <= 0) return '0分鐘';
-      const h = Math.floor(mins / 60);
-      const m = mins % 60;
-      if (h > 0 && m > 0) return `${h}小時${m}分`;
-      if (h > 0) return `${h}小時`;
-      return `${m}分鐘`;
-    }
-
-    function getAllAvailableDates(trip) {
-      const removedSet = new Set(trip.ui.removedDates || []);
-      const dateSet = new Set();
-      if (trip.meta.startDate && trip.meta.endDate) {
-        const count = Math.min(60, calcDaysInclusive(trip.meta.startDate, trip.meta.endDate));
-        for (let i = 0; i < count; i++) {
-          const d = addDaysToDateStr(trip.meta.startDate, i);
-          if (!removedSet.has(d)) dateSet.add(d);
-        }
-      }
-      (trip.ui.customDates || []).forEach(d => {
-        if (d && !removedSet.has(d)) dateSet.add(d);
-      });
-      trip.items.forEach(it => {
-        if (it.日期 && !removedSet.has(it.日期)) dateSet.add(it.日期);
-      });
-      const sorted = Array.from(dateSet).sort();
-      if (sorted.length === 0) {
-        return [trip.meta.startDate || '2026-12-21'];
-      }
-      return sorted;
-    }
-
-    function getKnownRegionsList(trip) {
-      const set = new Set();
-      [...(trip.items || []), ...(trip.references || [])].forEach(it => {
-        const r = (it.地區 || '').trim();
-        if (r && r !== '未分類地區') set.add(r);
-      });
-      return Array.from(set);
-    }
-
-    function getEffectiveTripCurrency(trip) {
-      if (trip.meta.destCurrency === 'OTHER') {
-        return (trip.meta.customCurrencyCode || 'OTHER').trim().toUpperCase() || 'OTHER';
-      }
-      return (trip.meta.destCurrency || 'JPY').toUpperCase();
-    }
-
-    /* Resolve rate to HKD using trip's locked/live rates across ALL currencies */
-    function getRateToHKD(currency, trip, explicitRate = null) {
-      if (explicitRate !== null && explicitRate !== undefined && explicitRate !== '' && !isNaN(Number(explicitRate))) {
-        return Number(explicitRate);
-      }
-      const cur = (currency || getEffectiveTripCurrency(trip)).trim().toUpperCase();
-      if (cur === 'HKD') return 1;
-      const tripEffective = getEffectiveTripCurrency(trip);
-      if (cur === tripEffective || cur === (trip.meta.destCurrency || '').toUpperCase()) {
-        return Number(trip.meta.exchangeRateToHKD) || (trip.meta.allRatesToHKD && trip.meta.allRatesToHKD[cur]) || CURRENCY_RATES_TO_HKD[cur] || 1;
-      }
-      const extraMatch = (trip.meta.extraDestinations || []).find(ed => {
-        const edCode = ed.currency === 'OTHER' ? (ed.customCurrencyCode || '').toUpperCase() : (ed.currency || '').toUpperCase();
-        return edCode === cur && Number(ed.rateToHKD) > 0;
-      });
-      if (extraMatch) {
-        return Number(extraMatch.rateToHKD);
-      }
-      if (trip.meta.customRatesMap && trip.meta.customRatesMap[cur]) {
-        return Number(trip.meta.customRatesMap[cur]);
-      }
-      if (trip.meta.allRatesToHKD && trip.meta.allRatesToHKD[cur]) {
-        return Number(trip.meta.allRatesToHKD[cur]);
-      }
-      return CURRENCY_RATES_TO_HKD[cur] || 1;
-    }
-
-    /* Automatically calculate planned total strictly using EXCEL unit prices × Trip Companion Headcount Settings */
-    function calcItemPlannedTotal(item, trip) {
-      const aPrice = Number(item.大人單價) || 0;
-      const cPrice = Number(item.小童單價) || 0;
-      const tPrice = Number(item.幼童單價) || 0;
-      const sPrice = Number(item.長者單價) || 0;
-
-      const aCnt = Number(trip.meta.adultCount) || 0;
-      const cCnt = Number(trip.meta.childCount) || 0;
-      const tCnt = Number(trip.meta.toddlerCount) || 0;
-      const sCnt = Number(trip.meta.seniorCount) || 0;
-
-      return aPrice * aCnt + cPrice * cCnt + tPrice * tCnt + sPrice * sCnt;
-    }
-
-    function escapeHtml(str) {
-      return String(str || '')
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-        .replace(/"/g, '&quot;');
-    }
-
-    /*************************************************************************
-     * LIVE EXCHANGE RATE UPDATER FOR ALL CURRENCIES & QUICK CONVERTER
-     *************************************************************************/
-    async function refreshAllLiveExchangeRates(silentToast = false) {
-      const trip = getCurrentTrip();
-      const effCur = getEffectiveTripCurrency(trip);
-      if (!trip.meta.allRatesToHKD) {
-        trip.meta.allRatesToHKD = { ...CURRENCY_RATES_TO_HKD };
-      }
-
-      try {
-        const res = await fetch('https://open.er-api.com/v6/latest/HKD');
-        const data = await res.json();
-        if (data && data.result === 'success' && data.rates) {
-          pushUndoSnapshot();
-          const ratesFromHKD = data.rates; // 1 HKD = X target_currency
-
-          // Update all standard supported currencies
-          SUPPORTED_CURRENCIES.forEach(c => {
-            if (c.code === 'HKD') {
-              trip.meta.allRatesToHKD['HKD'] = 1.0;
-            } else if (c.code !== 'OTHER' && ratesFromHKD[c.code] && ratesFromHKD[c.code] > 0) {
-              const rateToHKD = Number((1 / ratesFromHKD[c.code]).toFixed(6));
-              trip.meta.allRatesToHKD[c.code] = rateToHKD;
-              CURRENCY_RATES_TO_HKD[c.code] = rateToHKD;
+      if (firebaseDb) {
+        const curTrip = getCurrentTrip();
+        ensureTripRealtimeListener(curTrip.id);
+        initAllTripsCollectionListener();
+        // 首次啟動若雲端已有更新版本，立即拉取一次對齊
+        try {
+          const snap = await firebaseDb.collection('travel_notebooks').doc(curTrip.id).get();
+          if (snap.exists) {
+            const d = snap.data() || {};
+            if (d.tripData && d.updatedByDevice && d.updatedByDevice !== CLIENT_DEVICE_ID) {
+              applyRemoteTripUpdate(curTrip.id, d.tripData, Number(d.revision || 0));
             }
-          });
-
-          // Update any custom currency codes if supported by live API
-          if (trip.meta.customRatesMap) {
-            Object.keys(trip.meta.customRatesMap).forEach(code => {
-              const up = code.toUpperCase();
-              if (ratesFromHKD[up] && ratesFromHKD[up] > 0) {
-                const rateToHKD = Number((1 / ratesFromHKD[up]).toFixed(6));
-                trip.meta.customRatesMap[up] = rateToHKD;
-                trip.meta.allRatesToHKD[up] = rateToHKD;
-              }
-            });
           }
-
-          // Update main trip currency rate
-          if (effCur === 'HKD') {
-            trip.meta.exchangeRateToHKD = 1.0;
-          } else if (ratesFromHKD[effCur] && ratesFromHKD[effCur] > 0) {
-            trip.meta.exchangeRateToHKD = Number((1 / ratesFromHKD[effCur]).toFixed(6));
-          }
-
-          // Update extra destinations' currency rates
-          (trip.meta.extraDestinations || []).forEach(ed => {
-            const edCode = ed.currency === 'OTHER'
-              ? (ed.customCurrencyCode || '').trim().toUpperCase()
-              : (ed.currency || '').trim().toUpperCase();
-            if (edCode === 'HKD') {
-              ed.rateToHKD = 1.0;
-            } else if (edCode && ratesFromHKD[edCode] && ratesFromHKD[edCode] > 0) {
-              ed.rateToHKD = Number((1 / ratesFromHKD[edCode]).toFixed(6));
-            }
-          });
-
-          const updatedStamp = formatNowDateTimeStr();
-          trip.meta.rateLockedDate = updatedStamp;
-          persistState();
-          renderCurrentPage();
-          if (document.getElementById('quickConvAmount')) {
-            recalcQuickConverterModal();
-          }
-          if (!silentToast) {
-            showToast(`✅ 已即時更新一國/地區及多國/地區實時匯率（更新時間：${updatedStamp}）`, 'success');
-          }
-          return true;
-        }
-      } catch (e) {
-        console.warn('Live FX fetch error:', e);
-      }
-
-      // Offline fallback: reset to default benchmark rates and update timestamp
-      const fallbackStamp = formatNowDateTimeStr();
-      if (effCur !== 'OTHER' && trip.meta.allRatesToHKD[effCur]) {
-        trip.meta.exchangeRateToHKD = trip.meta.allRatesToHKD[effCur];
-      }
-      trip.meta.rateLockedDate = fallbackStamp;
-      persistState();
-      renderCurrentPage();
-      if (!silentToast) {
-        showToast(`⚠️ 目前為離線狀態，已套用基準匯率（${fallbackStamp}）`);
-      }
-      return false;
-    }
-
-    function refreshTodayExchangeRate() {
-      return refreshAllLiveExchangeRates(false);
-    }
-
-    let quickConvState = {
-      fromCur: 'JPY',
-      toCur: 'HKD',
-      amount: 10000
-    };
-
-    function openQuickCurrencyConverterModal(presetFrom = null, presetTo = null, presetAmt = null) {
-      const trip = getCurrentTrip();
-      const effCur = getEffectiveTripCurrency(trip);
-      if (presetFrom) quickConvState.fromCur = presetFrom;
-      else if (!quickConvState.fromCur) quickConvState.fromCur = effCur !== 'OTHER' ? effCur : 'JPY';
-      if (presetTo) quickConvState.toCur = presetTo;
-      if (presetAmt !== null) quickConvState.amount = presetAmt;
-
-      const html = `
-        <div class="space-y-3 text-xs">
-          <div class="flex items-center justify-between border-b border-[#EADBC8] pb-2">
-            <h3 class="text-base font-extrabold text-[#4A3B32]">💱 貨幣快速兌換計算器</h3>
-            <button onclick="closeModal()" class="text-[#7D685A] p-1"><i class="fa-solid fa-xmark text-lg"></i></button>
-          </div>
-
-          <div class="bg-[#FDF8F0] border border-[#EADBC8] rounded-2xl p-2.5 flex items-center justify-between gap-2">
-            <div class="text-[11px] text-[#5C493E]">
-              <div>📅 匯率基準日期：<b id="convRateDateLabel" class="text-[#4A3B32]">${escapeHtml(trip.meta.rateLockedDate)}</b></div>
-              <div class="text-[10px] text-[#7D685A]">預設使用新增行程當天匯率，按右側按鈕可更新全球實時匯率</div>
-            </div>
-            <button type="button" onclick="refreshAllLiveExchangeRates(false)"
-                    class="btn-cute shrink-0 bg-emerald-600 text-white px-2.5 py-1.5 text-[11px] font-extrabold flex items-center gap-1">
-              <i class="fa-solid fa-arrows-rotate"></i> 更新實時匯率
-            </button>
-          </div>
-
-          <div class="bg-gradient-to-br from-[#FFFDF9] to-[#FEF9C3]/70 border-2 border-[#FDE047] rounded-2xl p-3 space-y-2.5">
-            <div>
-              <label class="font-extrabold text-[#4A3B32] block mb-1">輸入兌換金額</label>
-              <div class="grid grid-cols-12 gap-1.5 items-center">
-                <input id="quickConvAmount" type="number" step="any" value="${quickConvState.amount}"
-                       oninput="quickConvState.amount = Number(this.value) || 0; recalcQuickConverterModal();"
-                       class="col-span-7 bg-white border-2 border-[#DECBB3] focus:border-[#F59E0B] rounded-xl px-3 py-2 text-base font-extrabold text-[#3D2E25] outline-none" />
-                <select id="quickConvFrom" onchange="quickConvState.fromCur = this.value; recalcQuickConverterModal();"
-                        class="col-span-5 bg-[#FFF4D9] border-2 border-[#DECBB3] rounded-xl px-2 py-2.5 font-extrabold text-xs text-[#4A3B32]">
-                  ${buildConverterCurrencyOptionsHtml(quickConvState.fromCur, trip)}
-                </select>
-              </div>
-            </div>
-
-            <div class="flex items-center justify-center">
-              <button type="button" onclick="swapQuickConverterCurrencies()"
-                      class="btn-cute bg-white border border-[#DECBB3] hover:bg-amber-50 text-[#4A3B32] px-3.5 py-1.5 text-xs font-extrabold flex items-center gap-1.5">
-                <i class="fa-solid fa-right-left text-amber-600"></i> 互換貨幣類別
-              </button>
-            </div>
-
-            <div>
-              <label class="font-extrabold text-[#4A3B32] block mb-1">兌換目標貨幣</label>
-              <div class="grid grid-cols-12 gap-1.5 items-center">
-                <div id="quickConvResultDisplay"
-                     class="col-span-7 bg-white border-2 border-emerald-300 rounded-xl px-3 py-2 text-base font-extrabold text-emerald-700 truncate">
-                  0
-                </div>
-                <select id="quickConvTo" onchange="quickConvState.toCur = this.value; recalcQuickConverterModal();"
-                        class="col-span-5 bg-[#E3F6F5] border-2 border-[#7DD3FC] rounded-xl px-2 py-2.5 font-extrabold text-xs text-[#1E3A8A]">
-                  ${buildConverterCurrencyOptionsHtml(quickConvState.toCur, trip)}
-                </select>
-              </div>
-            </div>
-
-            <div id="quickConvRateFormula" class="text-[11px] font-bold text-center text-[#5C493E] bg-white/80 rounded-xl py-1.5 px-2 border border-[#EADBC8]">
-            </div>
-          </div>
-
-          <!-- Quick Reference Table for Major Trip Currencies -->
-          <div id="quickConvAllRatesGrid" class="space-y-1.5"></div>
-        </div>
-      `;
-      openModal(html);
-      recalcQuickConverterModal();
-    }
-
-    function swapQuickConverterCurrencies() {
-      const tmp = quickConvState.fromCur;
-      quickConvState.fromCur = quickConvState.toCur;
-      quickConvState.toCur = tmp;
-      const fromEl = document.getElementById('quickConvFrom');
-      const toEl = document.getElementById('quickConvTo');
-      if (fromEl) fromEl.value = quickConvState.fromCur;
-      if (toEl) toEl.value = quickConvState.toCur;
-      recalcQuickConverterModal();
-    }
-
-    function recalcQuickConverterModal() {
-      const trip = getCurrentTrip();
-      const fromCur = quickConvState.fromCur || 'JPY';
-      const toCur = quickConvState.toCur || 'HKD';
-      const amt = Number(quickConvState.amount) || 0;
-
-      const fromRateHKD = getRateToHKD(fromCur, trip);
-      const toRateHKD = getRateToHKD(toCur, trip);
-      const crossRate = toRateHKD > 0 ? (fromRateHKD / toRateHKD) : 0;
-      const converted = amt * crossRate;
-
-      const resEl = document.getElementById('quickConvResultDisplay');
-      const formulaEl = document.getElementById('quickConvRateFormula');
-      const dateEl = document.getElementById('convRateDateLabel');
-      const gridEl = document.getElementById('quickConvAllRatesGrid');
-
-      if (dateEl) dateEl.textContent = trip.meta.rateLockedDate;
-      if (resEl) {
-        resEl.textContent = converted.toLocaleString(undefined, { maximumFractionDigits: 2 });
-      }
-      if (formulaEl) {
-        formulaEl.innerHTML = `即時換算率：1 <b>${escapeHtml(fromCur)}</b> = <b>${crossRate.toFixed(5)}</b> ${escapeHtml(toCur)} ｜ 1 ${escapeHtml(fromCur)} = ${fromRateHKD} HKD`;
-      }
-      if (gridEl) {
-        const displayCodes = ['JPY', 'HKD', 'CNY', 'TWD', 'KRW', 'USD', 'EUR', 'GBP', 'THB', 'AUD'];
-        gridEl.innerHTML = `
-          <div class="text-[11px] font-extrabold text-[#4A3B32]">📊 各貨幣即時對港幣 (HKD) 參考匯率表：</div>
-          <div class="grid grid-cols-2 gap-1.5">
-            ${displayCodes.map(code => {
-              const r = getRateToHKD(code, trip);
-              return `
-                <div onclick="quickConvState.fromCur='${code}'; document.getElementById('quickConvFrom').value='${code}'; recalcQuickConverterModal();"
-                     class="cursor-pointer bg-white hover:bg-amber-50 border border-[#EADBC8] rounded-xl px-2.5 py-1.5 flex items-center justify-between text-[11px]">
-                  <span class="font-extrabold text-[#4A3B32]">1 ${code}</span>
-                  <span class="font-bold text-sky-700">${r} HKD</span>
-                </div>
-              `;
-            }).join('')}
-          </div>
-        `;
+        } catch (e) {}
       }
     }
 
@@ -2295,7 +2392,7 @@
       if (pwd) {
         unlockedTripIds.add(newId);
       }
-      bindTripRealtimeListener(newId);
+      ensureTripRealtimeListener(newId);
       persistState();
       closeModal();
       renderCurrentPage();
@@ -2444,7 +2541,7 @@
     function switchActiveTrip(tripId) {
       if (!appState.trips[tripId]) return;
       appState.activeTripId = tripId;
-      bindTripRealtimeListener(tripId);
+      ensureTripRealtimeListener(tripId);
       persistState();
       closeModal();
       renderCurrentPage();
@@ -2457,13 +2554,16 @@
       pushUndoSnapshot();
       delete appState.trips[tripId];
       unlockedTripIds.delete(tripId);
+      if (firebaseDb) {
+        firebaseDb.collection('travel_notebooks').doc(tripId).delete().catch(() => {});
+      }
 
       const remainingIds = Object.keys(appState.trips);
       if (remainingIds.length === 0) {
         const freshId = `trip-${Date.now()}`;
         appState.trips[freshId] = createTripObject(freshId, { destination: '日本東京', startDate: '2026-12-21', endDate: '2026-12-25' }, []);
         appState.activeTripId = freshId;
-        bindTripRealtimeListener(freshId);
+        ensureTripRealtimeListener(freshId);
         persistState();
         openTripsModal();
         renderCurrentPage();
@@ -2473,7 +2573,7 @@
 
       if (appState.activeTripId === tripId) {
         appState.activeTripId = remainingIds[0];
-        bindTripRealtimeListener(appState.activeTripId);
+        ensureTripRealtimeListener(appState.activeTripId);
       }
       persistState();
       openTripsModal();
@@ -2482,18 +2582,922 @@
     }
 
     /*************************************************************************
-     * 10. PRINT PDF MODAL
+     * 16. PAGE 5: 交通與路線圖 (PASSES, NETWORK MAPS, GOOGLE DRIVE & PASTE)
+     *************************************************************************/
+    const TRANSIT_MAX_SYNC_BYTES = 700 * 1024; // 700 KB 上限提示門檻
+
+    function extractGoogleDriveFileId(urlStr) {
+      const s = String(urlStr || '').trim();
+      if (!s) return '';
+      const m1 = s.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]+)/);
+      if (m1) return m1[1];
+      const m2 = s.match(/drive\.google\.com\/open\?id=([a-zA-Z0-9_-]+)/);
+      if (m2) return m2[1];
+      const m3 = s.match(/docs\.google\.com\/(?:document|spreadsheets|presentation)\/d\/([a-zA-Z0-9_-]+)/);
+      if (m3) return m3[1];
+      const m4 = s.match(/[?&]id=([a-zA-Z0-9_-]+)/);
+      if (m4 && s.includes('google.com')) return m4[1];
+      return '';
+    }
+
+    function getGoogleDrivePreviewImgUrl(urlStr) {
+      const fid = extractGoogleDriveFileId(urlStr);
+      if (!fid) return '';
+      return `https://drive.google.com/thumbnail?id=${fid}&sz=w1200`;
+    }
+
+    function resolveTransitCardTargetLink(item) {
+      const gLink = (item.googleDriveLink || '').trim();
+      const wLink = (item.url || '').trim();
+      if (gLink) return gLink;
+      if (wLink) return wLink;
+      return '';
+    }
+
+    function handleTransitImageClick(kind, itemId) {
+      const trip = getCurrentTrip();
+      const list = kind === 'pass' ? (trip.passes || []) : (trip.networkMaps || []);
+      const item = list.find(x => x.id === itemId);
+      if (!item) return;
+
+      const targetLink = resolveTransitCardTargetLink(item);
+      if (targetLink) {
+        const finalUrl = targetLink.startsWith('http') ? targetLink : `https://${targetLink}`;
+        window.open(finalUrl, '_blank', 'noopener,noreferrer');
+        showToast('🔗 已自動跳轉開啟網頁 / Google Drive 檔案！', 'success');
+      } else if (item.image) {
+        openLightbox(item.image, item.name || '路線圖預覽');
+      } else {
+        showToast('此項目尚未設定網址、Google Drive 連結或圖片', 'error');
+      }
+    }
+
+    function formatTransitPricesDisplay(p) {
+      const a = p.adultPrice !== undefined && p.adultPrice !== '' ? String(p.adultPrice).trim() : '';
+      const c = p.childPrice !== undefined && p.childPrice !== '' ? String(p.childPrice).trim() : '';
+      const s = p.seniorPrice !== undefined && p.seniorPrice !== '' ? String(p.seniorPrice).trim() : '';
+      const t = p.toddlerPrice !== undefined && p.toddlerPrice !== '' ? String(p.toddlerPrice).trim() : '';
+
+      const parts = [];
+      if (a) parts.push(`大人: ${a}`);
+      if (c) parts.push(`小朋友: ${c}`);
+      if (s) parts.push(`長者: ${s}`);
+      if (t) parts.push(`幼童: ${t}`);
+
+      if (parts.length > 0) return parts.join(' ｜ ');
+      return p.price || '';
+    }
+
+    function compressDataUrlImage(dataUrl, maxDim = 1280, quality = 0.72) {
+      return new Promise((resolve) => {
+        const img = new Image();
+        img.onload = () => {
+          let w = img.width;
+          let h = img.height;
+          if (w > maxDim || h > maxDim) {
+            if (w >= h) {
+              h = Math.round((h * maxDim) / w);
+              w = maxDim;
+            } else {
+              w = Math.round((w * maxDim) / h);
+              h = maxDim;
+            }
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fillRect(0, 0, w, h);
+          ctx.drawImage(img, 0, 0, w, h);
+          resolve(canvas.toDataURL('image/jpeg', quality));
+        };
+        img.onerror = () => resolve(dataUrl);
+        img.src = dataUrl;
+      });
+    }
+
+    function showTransitFileTooLargeModal(sizeKb, onCompressCallback, onSwitchToDriveCallback) {
+      const overlay = document.createElement('div');
+      overlay.id = 'largeFileWarningOverlay';
+      overlay.className = 'fixed inset-0 z-[130] bg-black/60 backdrop-blur-xs flex items-center justify-center p-4';
+      overlay.innerHTML = `
+        <div class="bg-[#FFFDF9] border-2 border-amber-400 rounded-3xl max-w-sm w-full p-4 shadow-2xl space-y-3 text-xs">
+          <div class="flex items-center justify-between border-b border-[#EADBC8] pb-2">
+            <h3 class="text-sm font-extrabold text-amber-900 flex items-center gap-1.5">
+              <span class="text-lg">⚠️</span> 檔案容量過大提示 (${sizeKb} KB)
+            </h3>
+            <button type="button" id="btnCloseLargeWarn" class="text-gray-500 p-1"><i class="fa-solid fa-xmark text-base"></i></button>
+          </div>
+          <div class="bg-amber-50 border border-amber-200 rounded-2xl p-2.5 text-[#5C493E] space-y-1 leading-relaxed">
+            <p>您上傳／貼上的圖片或 PDF 檔案容量為 <b>${sizeKb} KB</b>（超過建議同步上限 <b>700 KB</b>）。</p>
+            <p>為確保多設備雲端即時同步流暢且不超出資料庫單筆限制，建議您：</p>
+          </div>
+          <div class="space-y-2 pt-1">
+            <button type="button" id="btnWarnCompress"
+                    class="btn-cute w-full bg-emerald-600 text-white py-2.5 px-3 text-xs font-extrabold flex items-center justify-center gap-1.5">
+              <i class="fa-solid fa-compress"></i> 自動壓縮圖片並繼續使用（推薦）
+            </button>
+            <button type="button" id="btnWarnUseDrive"
+                    class="btn-cute w-full bg-sky-600 text-white py-2.5 px-3 text-xs font-extrabold flex items-center justify-center gap-1.5">
+              <i class="fa-brands fa-google-drive"></i> 改用 Google Drive PDF / 圖片檔連結
+            </button>
+            <button type="button" id="btnWarnKeepRaw"
+                    class="btn-cute w-full bg-white border border-[#DECBB3] text-[#5C493E] py-2 px-3 text-[11px] font-bold">
+              僅保留於本機（不壓縮）
+            </button>
+          </div>
+        </div>
+      `;
+      document.body.appendChild(overlay);
+
+      const closeWarn = () => overlay.remove();
+      overlay.querySelector('#btnCloseLargeWarn').onclick = closeWarn;
+      overlay.querySelector('#btnWarnCompress').onclick = async () => {
+        closeWarn();
+        if (onCompressCallback) await onCompressCallback(true);
+      };
+      overlay.querySelector('#btnWarnUseDrive').onclick = () => {
+        closeWarn();
+        if (onSwitchToDriveCallback) onSwitchToDriveCallback();
+      };
+      overlay.querySelector('#btnWarnKeepRaw').onclick = async () => {
+        closeWarn();
+        if (onCompressCallback) await onCompressCallback(false);
+      };
+    }
+
+    async function convertFileOrPdfToDataUrl(file) {
+      if (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')) {
+        const arrayBuf = await file.arrayBuffer();
+        const pdf = await pdfjsLib.getDocument({ data: arrayBuf }).promise;
+        const page = await pdf.getPage(1);
+        const viewport = page.getViewport({ scale: 1.6 });
+        const canvas = document.createElement('canvas');
+        canvas.width = viewport.width;
+        canvas.height = viewport.height;
+        const ctx = canvas.getContext('2d');
+        await page.render({ canvasContext: ctx, viewport }).promise;
+        return canvas.toDataURL('image/jpeg', 0.85);
+      }
+      return await new Promise((resolve, reject) => {
+        const r = new FileReader();
+        r.onload = () => resolve(r.result);
+        r.onerror = reject;
+        r.readAsDataURL(file);
+      });
+    }
+
+    function highlightTransitText(text, rawQuery) {
+      const raw = String(text || '');
+      if (!rawQuery) return escapeHtml(raw);
+      const q = rawQuery.trim();
+      if (!q) return escapeHtml(raw);
+      const escapedQ = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const regex = new RegExp(`(${escapedQ})`, 'gi');
+      return raw.split(regex).map((part, i) =>
+        i % 2 === 1
+          ? `<mark class="transit-hl">${escapeHtml(part)}</mark>`
+          : escapeHtml(part)
+      ).join('');
+    }
+
+    function handleTransitSearchInput(val) {
+      const trip = getCurrentTrip();
+      trip.ui.transitSearchQuery = val;
+
+      if (isTransitSearchComposing) return;
+
+      persistState();
+      updateTransitSearchResultsPartial();
+    }
+
+    function updateTransitSearchResultsPartial() {
+      const trip = getCurrentTrip();
+      const container = document.getElementById('transitSearchResultsContainer');
+      const clearBtn = document.getElementById('transitSearchClearBtn');
+      const hitBadge = document.getElementById('transitSearchHitBadge');
+      const q = (trip.ui.transitSearchQuery || '').trim();
+
+      if (clearBtn) {
+        clearBtn.classList.toggle('hidden', !q);
+      }
+
+      if (!container) return;
+      const result = buildTransitSearchResultsHtmlAndCount(trip);
+      container.innerHTML = result.html;
+
+      if (hitBadge) {
+        if (q) {
+          hitBadge.textContent = `找到 ${result.totalHits} 筆符合`;
+          hitBadge.classList.remove('hidden');
+        } else {
+          hitBadge.classList.add('hidden');
+        }
+      }
+
+      if (q) {
+        const firstHit = container.querySelector('.search-hit-card');
+        if (firstHit) {
+          firstHit.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
+      }
+    }
+
+    function clearTransitSearch() {
+      const trip = getCurrentTrip();
+      trip.ui.transitSearchQuery = '';
+      const box = document.getElementById('transitSearchBox');
+      if (box) {
+        box.value = '';
+        box.focus();
+      }
+      persistState();
+      updateTransitSearchResultsPartial();
+    }
+
+    function buildTransitSearchResultsHtmlAndCount(trip) {
+      const passes = trip.passes || [];
+      const maps = trip.networkMaps || [];
+      const qRaw = (trip.ui.transitSearchQuery || '').trim();
+      const q = qRaw.toLowerCase();
+
+      const matchedPasses = !q
+        ? passes
+        : passes.filter(p => {
+            const priceText = formatTransitPricesDisplay(p);
+            const hay = `${p.name} ${priceText} ${p.applicable} ${p.notApplicable} ${p.note || ''} ${p.url || ''} ${p.googleDriveLink || ''}`.toLowerCase();
+            return hay.includes(q);
+          });
+
+      const matchedMaps = !q
+        ? maps
+        : maps.filter(m => {
+            const priceText = formatTransitPricesDisplay(m);
+            const hay = `${m.name} ${m.routeNote} ${priceText} ${m.applicable || ''} ${m.note || ''} ${m.url || ''} ${m.googleDriveLink || ''}`.toLowerCase();
+            return hay.includes(q);
+          });
+
+      const matchedScheduleItems = !q
+        ? []
+        : (trip.items || []).filter(it => {
+            const hay = `${it.交通 || ''} ${it.內容 || ''} ${it.地區 || ''} ${it.地址 || ''}`.toLowerCase();
+            return hay.includes(q);
+          });
+
+      const totalHits = matchedPasses.length + matchedMaps.length + matchedScheduleItems.length;
+
+      const html = `
+        <!-- Schedule Transit Matches when Searching -->
+        ${q && matchedScheduleItems.length > 0 ? `
+          <div class="space-y-2">
+            <div class="font-extrabold text-amber-900 bg-amber-100 border border-amber-300 px-3 py-1.5 rounded-xl flex items-center justify-between">
+              <span>🗓️ 行程表中的相關交通／站名（共 ${matchedScheduleItems.length} 筆）</span>
+              <span class="text-[10px]">點擊跳轉該日時間表</span>
+            </div>
+            ${matchedScheduleItems.map(it => `
+              <div onclick="${it.日期 ? `changeScheduleDate('${it.日期}'); switchPage(1);` : `switchPage(2);`}"
+                   class="notebook-card search-hit-card p-3 space-y-1 cursor-pointer">
+                <div class="flex items-center justify-between gap-1">
+                  <span class="font-extrabold text-[#3D2E25]">${highlightTransitText(it.內容 || '(未命名行程)', qRaw)}</span>
+                  <span class="text-[10px] font-bold bg-white border border-amber-300 px-2 py-0.5 rounded-full">
+                    ${it.日期 ? `${it.日期} ${it.開始時間 || ''}` : '地區庫待排程'}
+                  </span>
+                </div>
+                ${it.交通 ? `<div class="text-[11px] text-sky-900 font-bold">🚇 ${highlightTransitText(it.交通, qRaw)}</div>` : ''}
+                ${it.地址 ? `<div class="text-[10px] text-[#7D685A]">📍 ${highlightTransitText(it.地址, qRaw)}</div>` : ''}
+              </div>
+            `).join('')}
+          </div>
+        ` : ''}
+
+        <!-- Section 1: Transit Passes -->
+        <div class="space-y-2.5">
+          <div class="flex items-center justify-between">
+            <span class="font-extrabold text-[#4A3B32]">🎫 交通 Pass 詳細適用範圍（共 ${matchedPasses.length} 張）</span>
+            <button onclick="openTransitEditorModal('pass', null)" class="btn-cute bg-[#FF9AA2] text-white px-2.5 py-1 text-[11px]">
+              <i class="fa-solid fa-plus"></i> 新增 Pass
+            </button>
+          </div>
+
+          ${matchedPasses.length === 0 ? `
+            <div class="notebook-dashed p-4 text-center text-gray-500">找不到符合「${escapeHtml(qRaw)}」的交通 Pass</div>
+          ` : matchedPasses.map(p => {
+            const priceLine = formatTransitPricesDisplay(p);
+            const targetLink = resolveTransitCardTargetLink(p);
+            const displayImg = p.image || getGoogleDrivePreviewImgUrl(p.googleDriveLink) || makePassSvgDataUri(p.name, '點擊編輯上傳圖片或連結', '#0284C7', p.name);
+            return `
+              <div class="notebook-card p-3 space-y-2 ${q ? 'search-hit-card' : ''}">
+                <div class="flex items-start justify-between gap-2">
+                  <div class="min-w-0">
+                    <div class="text-sm font-extrabold text-[#3D2E25]">${highlightTransitText(p.name, qRaw)}</div>
+                    ${priceLine ? `<div class="text-[11px] font-bold text-rose-700 mt-0.5">💰 ${highlightTransitText(priceLine, qRaw)}</div>` : ''}
+                  </div>
+                  <div class="flex items-center gap-1 shrink-0">
+                    <button onclick="openTransitEditorModal('pass', '${p.id}')" title="編輯此 Pass"
+                            class="btn-cute bg-[#FFF4D9] border border-[#F3D19E] text-[#6E4E1E] px-2 py-1 text-[11px]">
+                      <i class="fa-solid fa-pen-to-square"></i> 編輯
+                    </button>
+                    <button onclick="deleteTransitPass('${p.id}')" title="刪除" class="text-rose-500 p-1"><i class="fa-solid fa-trash"></i></button>
+                  </div>
+                </div>
+
+                <div class="bg-emerald-50 border border-emerald-200 rounded-xl p-2 text-[11px] text-emerald-900">
+                  <b>✅ 適用性／路線：</b>${highlightTransitText(p.applicable, qRaw)}
+                </div>
+
+                ${p.notApplicable ? `
+                  <div class="bg-rose-50 border border-rose-200 rounded-xl p-2 text-[11px] text-rose-900">
+                    <b>❌ 不適用範圍：</b>${highlightTransitText(p.notApplicable, qRaw)}
+                  </div>
+                ` : ''}
+
+                ${p.note ? `
+                  <div class="bg-[#FDF8F0] border border-[#EADBC8] rounded-xl p-2 text-[11px] text-[#5C493E]">
+                    <b>📝 備註：</b>${highlightTransitText(p.note, qRaw)}
+                  </div>
+                ` : ''}
+
+                ${(p.url || p.googleDriveLink) ? `
+                  <div class="flex flex-wrap gap-1.5 text-[10px]">
+                    ${p.url ? `
+                      <a href="${escapeHtml(p.url)}" target="_blank" rel="noopener"
+                         class="inline-flex items-center gap-1 bg-sky-50 border border-sky-300 text-sky-800 px-2 py-1 rounded-lg font-extrabold">
+                        <i class="fa-solid fa-globe"></i> 官方網址
+                      </a>
+                    ` : ''}
+                    ${p.googleDriveLink ? `
+                      <a href="${escapeHtml(p.googleDriveLink)}" target="_blank" rel="noopener"
+                         class="inline-flex items-center gap-1 bg-amber-50 border border-amber-300 text-amber-900 px-2 py-1 rounded-lg font-extrabold">
+                        <i class="fa-brands fa-google-drive"></i> Google Drive PDF/圖片
+                      </a>
+                    ` : ''}
+                  </div>
+                ` : ''}
+
+                <!-- Clickable Image: Auto-Hyperlinks to Google Drive PDF / Web URL if configured -->
+                <div onclick="handleTransitImageClick('pass', '${p.id}')"
+                     title="${targetLink ? '點擊自動跳轉開啟網頁 / Google Drive 檔案' : '點擊全螢幕放大預覽'}"
+                     class="cursor-pointer relative group rounded-xl overflow-hidden border border-[#EADBC8]">
+                  <img src="${displayImg}" alt="${escapeHtml(p.name)}" class="w-full h-36 object-cover" />
+                  <div class="absolute bottom-1.5 right-1.5 ${targetLink ? 'bg-sky-700/90' : 'bg-black/70'} text-white px-2.5 py-0.5 rounded-lg text-[10px] font-bold flex items-center gap-1">
+                    <i class="fa-solid ${targetLink ? 'fa-arrow-up-right-from-square' : 'fa-magnifying-glass-plus'}"></i>
+                    ${targetLink ? '點擊圖片開啟連結 / Drive PDF' : '點擊放大路線圖'}
+                  </div>
+                </div>
+
+                <div class="flex items-center gap-1.5 pt-1">
+                  <label class="btn-cute cursor-pointer bg-[#FFF4D9] border border-[#F3D19E] text-[#6E4E1E] px-2.5 py-1.5 text-[11px] flex-1 text-center">
+                    <i class="fa-solid fa-upload"></i> 快速上傳圖片/PDF
+                    <input type="file" accept="image/*,.pdf" class="hidden" onchange="handleTransitFileUpload(event, 'pass', '${p.id}')" />
+                  </label>
+                  ${p.image ? `<button onclick="openLightbox('${p.image}', '${escapeHtml(p.name)}')" class="btn-cute bg-sky-600 text-white px-2.5 py-1.5 text-[11px]">全螢幕放大</button>` : ''}
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+
+        <!-- Section 2: Comprehensive Tokyo Subway/JR/Private Railway Maps -->
+        <div class="space-y-2.5 pt-2">
+          <div class="flex items-center justify-between">
+            <span class="font-extrabold text-[#4A3B32]">🗺️ 完整版鐵道・地鐵・私鐵路線圖（共 ${matchedMaps.length} 張）</span>
+            <button onclick="openTransitEditorModal('map', null)" class="btn-cute bg-[#2C6E6A] text-white px-2.5 py-1 text-[11px]">
+              <i class="fa-solid fa-plus"></i> 新增路線圖
+            </button>
+          </div>
+
+          ${matchedMaps.length === 0 ? `
+            <div class="notebook-dashed p-4 text-center text-gray-500">找不到符合「${escapeHtml(qRaw)}」的鐵道路線圖</div>
+          ` : matchedMaps.map(m => {
+            const priceLine = formatTransitPricesDisplay(m);
+            const targetLink = resolveTransitCardTargetLink(m);
+            const displayImg = m.image || getGoogleDrivePreviewImgUrl(m.googleDriveLink) || makePassSvgDataUri(m.name, '點擊編輯上傳圖片或 Google Drive 連結', '#1971C2', m.name);
+            return `
+              <div class="notebook-card p-3 space-y-2 ${q ? 'search-hit-card' : ''}">
+                <div class="flex items-start justify-between gap-2">
+                  <div class="min-w-0">
+                    <div class="text-sm font-extrabold text-[#3D2E25]">${highlightTransitText(m.name, qRaw)}</div>
+                    ${priceLine ? `<div class="text-[11px] font-bold text-rose-700 mt-0.5">💰 ${highlightTransitText(priceLine, qRaw)}</div>` : ''}
+                    ${m.routeNote ? `<div class="text-[11px] text-[#7D685A] mt-0.5">${highlightTransitText(m.routeNote, qRaw)}</div>` : ''}
+                  </div>
+                  <div class="flex items-center gap-1 shrink-0">
+                    <button onclick="openTransitEditorModal('map', '${m.id}')" title="編輯此路線圖"
+                            class="btn-cute bg-[#FFF4D9] border border-[#F3D19E] text-[#6E4E1E] px-2 py-1 text-[11px]">
+                      <i class="fa-solid fa-pen-to-square"></i> 編輯
+                    </button>
+                    <button onclick="deleteNetworkMap('${m.id}')" title="刪除" class="text-rose-500 p-1"><i class="fa-solid fa-trash"></i></button>
+                  </div>
+                </div>
+
+                ${m.applicable ? `
+                  <div class="bg-emerald-50 border border-emerald-200 rounded-xl p-2 text-[11px] text-emerald-900">
+                    <b>✅ 適用性：</b>${highlightTransitText(m.applicable, qRaw)}
+                  </div>
+                ` : ''}
+
+                ${m.note ? `
+                  <div class="bg-[#FDF8F0] border border-[#EADBC8] rounded-xl p-2 text-[11px] text-[#5C493E]">
+                    <b>📝 備註：</b>${highlightTransitText(m.note, qRaw)}
+                  </div>
+                ` : ''}
+
+                ${(m.url || m.googleDriveLink) ? `
+                  <div class="flex flex-wrap gap-1.5 text-[10px]">
+                    ${m.url ? `
+                      <a href="${escapeHtml(m.url)}" target="_blank" rel="noopener"
+                         class="inline-flex items-center gap-1 bg-sky-50 border border-sky-300 text-sky-800 px-2 py-1 rounded-lg font-extrabold">
+                        <i class="fa-solid fa-globe"></i> 路線網址
+                      </a>
+                    ` : ''}
+                    ${m.googleDriveLink ? `
+                      <a href="${escapeHtml(m.googleDriveLink)}" target="_blank" rel="noopener"
+                         class="inline-flex items-center gap-1 bg-amber-50 border border-amber-300 text-amber-900 px-2 py-1 rounded-lg font-extrabold">
+                        <i class="fa-brands fa-google-drive"></i> Google Drive PDF/圖片
+                      </a>
+                    ` : ''}
+                  </div>
+                ` : ''}
+
+                <!-- Clickable Image: Auto-Hyperlinks to Google Drive PDF / Web URL if configured -->
+                <div onclick="handleTransitImageClick('map', '${m.id}')"
+                     title="${targetLink ? '點擊自動跳轉開啟網頁 / Google Drive 檔案' : '點擊全螢幕放大預覽'}"
+                     class="cursor-pointer relative rounded-xl overflow-hidden border border-[#EADBC8]">
+                  <img src="${displayImg}" alt="${escapeHtml(m.name)}" class="w-full h-44 object-cover" />
+                  <div class="absolute bottom-1.5 right-1.5 ${targetLink ? 'bg-sky-700/90' : 'bg-black/70'} text-white px-2.5 py-1 rounded-lg text-[11px] font-bold flex items-center gap-1">
+                    <i class="fa-solid ${targetLink ? 'fa-arrow-up-right-from-square' : 'fa-expand'}"></i>
+                    ${targetLink ? '點擊圖片開啟連結 / Drive PDF' : '點擊全螢幕縮放查看站名'}
+                  </div>
+                </div>
+
+                <div class="flex items-center gap-1.5">
+                  <label class="btn-cute cursor-pointer bg-[#E3F6F5] border border-[#7DD3FC] text-[#1E40AF] px-2.5 py-1.5 text-[11px] flex-1 text-center">
+                    <i class="fa-solid fa-file-arrow-up"></i> 替換自訂地圖 (JPG/PNG/PDF)
+                    <input type="file" accept="image/*,.pdf" class="hidden" onchange="handleTransitFileUpload(event, 'map', '${m.id}')" />
+                  </label>
+                  ${m.image ? `<button onclick="openLightbox('${m.image}', '${escapeHtml(m.name)}')" class="btn-cute bg-sky-600 text-white px-2.5 py-1.5 text-[11px]">全螢幕放大</button>` : ''}
+                </div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      `;
+
+      return { html, totalHits };
+    }
+
+    function renderPage5TransitMaps(trip) {
+      const qRaw = (trip.ui.transitSearchQuery || '').trim();
+      const resultsObj = buildTransitSearchResultsHtmlAndCount(trip);
+
+      return `
+        <div class="space-y-3 text-xs">
+          <!-- Search Bar Card -->
+          <div class="notebook-card p-3 space-y-2 bg-gradient-to-r from-[#E3F6F5]/80 via-[#FFFDF9] to-[#FFF4D9]/80">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-extrabold text-[#4A3B32]">🔍 搜尋交通路線／站名／Pass（支援速成/倉頡選字）</span>
+              <span id="transitSearchHitBadge" class="${qRaw ? '' : 'hidden'} bg-amber-400 text-[#4A3B32] px-2 py-0.5 rounded-full text-[10px] font-extrabold">
+                找到 ${resultsObj.totalHits} 筆符合
+              </span>
+            </div>
+            <div class="relative">
+              <i class="fa-solid fa-magnifying-glass absolute left-3 top-1/2 -translate-y-1/2 text-[#9C8675] text-xs"></i>
+              <input id="transitSearchBox" type="text"
+                     value="${escapeHtml(trip.ui.transitSearchQuery || '')}"
+                     oncompositionstart="isTransitSearchComposing = true;"
+                     oncompositionend="isTransitSearchComposing = false; handleTransitSearchInput(this.value);"
+                     oninput="handleTransitSearchInput(this.value);"
+                     placeholder="輸入路線或站名搜尋（如：山手線、銀座線、上野、Suica、小田急）..."
+                     class="w-full bg-white border-2 border-[#DECBB3] focus:border-[#0284C7] rounded-xl pl-8 pr-8 py-2 text-xs font-extrabold text-[#4A3B32] outline-none" />
+              <button id="transitSearchClearBtn" type="button" onclick="clearTransitSearch()" title="清除搜尋"
+                      class="${qRaw ? '' : 'hidden'} absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-rose-500 text-xs">
+                <i class="fa-solid fa-circle-xmark"></i>
+              </button>
+            </div>
+          </div>
+
+          <!-- Isolated Search Results Container -->
+          <div id="transitSearchResultsContainer" class="space-y-3">
+            ${resultsObj.html}
+          </div>
+        </div>
+      `;
+    }
+
+    async function handleTransitFileUpload(event, kind, targetId) {
+      const file = event.target.files[0];
+      if (!file) return;
+      showToast('正在處理圖片/PDF 路線圖...');
+
+      try {
+        const rawDataUrl = await convertFileOrPdfToDataUrl(file);
+        const approxBytes = Math.round((rawDataUrl.length * 3) / 4);
+        const sizeKb = Math.round(approxBytes / 1024);
+
+        const applyDataUrl = async (shouldCompress) => {
+          const finalUrl = shouldCompress ? await compressDataUrlImage(rawDataUrl, 1280, 0.72) : rawDataUrl;
+          pushUndoSnapshot();
+          const trip = getCurrentTrip();
+          if (kind === 'pass') {
+            const p = trip.passes.find(x => x.id === targetId);
+            if (p) p.image = finalUrl;
+          } else {
+            const m = trip.networkMaps.find(x => x.id === targetId);
+            if (m) m.image = finalUrl;
+          }
+          persistState();
+          renderCurrentPage();
+          showToast(shouldCompress ? '已自動壓縮並同步路線圖！🗺️' : '路線圖已儲存至本機！🗺️', 'success');
+        };
+
+        if (approxBytes > TRANSIT_MAX_SYNC_BYTES) {
+          showTransitFileTooLargeModal(
+            sizeKb,
+            applyDataUrl,
+            () => openTransitEditorModal(kind, targetId, true)
+          );
+        } else {
+          await applyDataUrl(false);
+        }
+      } catch (err) {
+        console.error(err);
+        showToast('檔案解析失敗，請改用 JPG/PNG 圖片或 Google Drive 連結', 'error');
+      } finally {
+        event.target.value = '';
+      }
+    }
+
+    /* Unified Add / Edit Modal for Transit Pass & Route Map with Print Screen Paste & Google Drive Link */
+    let transitEditorDraftImage = '';
+
+    function openTransitEditorModal(kind = 'pass', itemId = null, focusDriveInput = false) {
+      const trip = getCurrentTrip();
+      const list = kind === 'pass' ? (trip.passes || []) : (trip.networkMaps || []);
+      const existing = itemId ? list.find(x => x.id === itemId) : null;
+      transitEditorDraftImage = existing?.image || '';
+
+      const isEdit = Boolean(existing);
+      const modalTitle = isEdit
+        ? (kind === 'pass' ? '✏️ 編輯交通 Pass 詳情與路線圖' : '✏️ 編輯交通路線圖詳情')
+        : (kind === 'pass' ? '🎫 新增交通 Pass 與路線圖' : '🗺️ 新增交通路線圖');
+
+      const previewSrc = transitEditorDraftImage || getGoogleDrivePreviewImgUrl(existing?.googleDriveLink || '');
+
+      const html = `
+        <div id="transitEditorModalRoot" class="space-y-3 text-xs">
+          <div class="flex items-center justify-between border-b border-[#EADBC8] pb-2">
+            <h3 class="text-sm font-extrabold text-[#4A3B32]">${modalTitle}</h3>
+            <button type="button" onclick="closeModal()" class="text-[#7D685A] p-1"><i class="fa-solid fa-xmark text-lg"></i></button>
+          </div>
+
+          <!-- 1. Upload Image/PDF + Print Screen Direct Paste Zone -->
+          <div class="bg-[#F0F9FF] border-2 border-dashed border-[#7DD3FC] rounded-2xl p-2.5 space-y-2">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-extrabold text-[#1E3A8A]">🖼️ 上傳圖片 / PDF 或直接貼上截圖</span>
+              <label class="btn-cute cursor-pointer bg-sky-600 text-white px-2.5 py-1 text-[11px] font-extrabold shrink-0">
+                <i class="fa-solid fa-upload"></i> 上傳圖片 / PDF
+                <input type="file" accept="image/*,.pdf" class="hidden" onchange="handleTransitEditorFileSelect(event)" />
+              </label>
+            </div>
+
+            <!-- Print Screen Direct Paste Box -->
+            <div id="transitPasteZone" tabindex="0"
+                 class="bg-white border border-sky-300 focus:border-rose-500 focus:ring-2 focus:ring-rose-200 rounded-xl p-2 text-center cursor-pointer outline-none transition">
+              <div class="text-[11px] font-extrabold text-[#3D2E25]">
+                📋 點擊此處後直接按 <kbd class="bg-gray-100 border border-gray-300 px-1.5 py-0.5 rounded">Ctrl + V</kbd> 貼上 Print Screen 截圖
+              </div>
+              <div class="text-[10px] text-[#7D685A]">支援螢幕截圖直接貼上、上傳網頁圖片 (JPG/PNG) 或 PDF 檔案（檔案過大將自動彈窗提示）</div>
+            </div>
+
+            <div id="transitEditorPreviewWrap" class="${previewSrc ? '' : 'hidden'} relative rounded-xl overflow-hidden border border-[#DECBB3] bg-white">
+              <img id="transitEditorPreviewImg" src="${previewSrc}" alt="預覽圖" class="w-full max-h-36 object-contain bg-gray-50" />
+              <button type="button" onclick="clearTransitEditorDraftImage()"
+                      class="absolute top-1.5 right-1.5 bg-rose-600 text-white px-2 py-0.5 rounded-lg text-[10px] font-bold shadow">
+                <i class="fa-solid fa-trash"></i> 移除圖片
+              </button>
+            </div>
+          </div>
+
+          <!-- 2. Google Drive PDF/Image Link & Web URL -->
+          <div class="bg-[#FFFBEB] border border-[#FCD34D] rounded-2xl p-2.5 space-y-2">
+            <div>
+              <label class="font-extrabold text-[#78350F] block mb-0.5">
+                <i class="fa-brands fa-google-drive text-amber-600"></i> Google Drive 內 PDF / 圖片檔 Link（按圖片將自動超連結開啟）
+              </label>
+              <input id="teGoogleDriveLink" type="url" value="${escapeHtml(existing?.googleDriveLink || '')}"
+                     oninput="onTransitDriveLinkInput(this.value)"
+                     placeholder="貼上 https://drive.google.com/file/d/... 連結"
+                     class="w-full bg-white border border-amber-300 rounded-xl px-2.5 py-1.5 text-xs font-bold" />
+            </div>
+            <div>
+              <label class="font-extrabold text-[#4A3B32] block mb-0.5">🌐 相關網頁網址（Official URL / 路線網頁）</label>
+              <input id="teWebUrl" type="url" value="${escapeHtml(existing?.url || '')}"
+                     placeholder="https://..."
+                     class="w-full bg-white border border-[#DECBB3] rounded-xl px-2.5 py-1.5 text-xs" />
+            </div>
+          </div>
+
+          <!-- 3. Pass / Transit Route Name -->
+          <div>
+            <label class="font-extrabold text-[#4A3B32] block mb-0.5">🎫 PASS / 交通路線名稱（必填）</label>
+            <input id="teName" type="text" value="${escapeHtml(existing?.name || '')}"
+                   placeholder="例如：東京Metro地鐵 24小時券 / 山手線路線圖"
+                   class="w-full bg-white border border-[#DECBB3] rounded-xl px-2.5 py-1.5 font-extrabold text-xs" />
+          </div>
+
+          <!-- 4. 4-Tier Pricing: 大人、小朋友、長者、幼童費用 -->
+          <div class="bg-[#FDF8F0] border border-[#EADBC8] rounded-2xl p-2.5 space-y-1.5">
+            <div class="font-extrabold text-[#4A3B32]">💰 票價費用設定（可填貨幣與金額，如 700 JPY）：</div>
+            <div class="grid grid-cols-2 gap-1.5">
+              <div>
+                <label class="text-[10px] font-bold text-[#6E5A4F] block mb-0.5">🧑 大人費用</label>
+                <input id="teAdultPrice" type="text" value="${escapeHtml(existing?.adultPrice || '')}"
+                       placeholder="例: 700 JPY"
+                       class="w-full bg-white border border-[#DECBB3] rounded-xl px-2 py-1 font-bold" />
+              </div>
+              <div>
+                <label class="text-[10px] font-bold text-[#6E5A4F] block mb-0.5">🧒 小朋友費用</label>
+                <input id="teChildPrice" type="text" value="${escapeHtml(existing?.childPrice || '')}"
+                       placeholder="例: 350 JPY"
+                       class="w-full bg-white border border-[#DECBB3] rounded-xl px-2 py-1 font-bold" />
+              </div>
+              <div>
+                <label class="text-[10px] font-bold text-[#6E5A4F] block mb-0.5">👴 長者費用</label>
+                <input id="teSeniorPrice" type="text" value="${escapeHtml(existing?.seniorPrice || '')}"
+                       placeholder="例: 500 JPY"
+                       class="w-full bg-white border border-[#DECBB3] rounded-xl px-2 py-1 font-bold" />
+              </div>
+              <div>
+                <label class="text-[10px] font-bold text-[#6E5A4F] block mb-0.5">👶 幼童費用</label>
+                <input id="teToddlerPrice" type="text" value="${escapeHtml(existing?.toddlerPrice || '')}"
+                       placeholder="例: 免費 / 0 JPY"
+                       class="w-full bg-white border border-[#DECBB3] rounded-xl px-2 py-1 font-bold" />
+              </div>
+            </div>
+            ${existing?.price && !existing?.adultPrice ? `
+              <div class="text-[10px] text-[#7D685A]">舊版票價摘要：${escapeHtml(existing.price)}</div>
+            ` : ''}
+          </div>
+
+          <!-- 5. Applicability & Notes -->
+          <div>
+            <label class="font-extrabold text-[#4A3B32] block mb-0.5">✅ 適用性（適用路線、區間或使用天數）</label>
+            <textarea id="teApplicable" rows="2" placeholder="輸入適用路線、範圍與天數..."
+                      class="w-full bg-white border border-[#DECBB3] rounded-xl px-2.5 py-1.5">${escapeHtml(existing?.applicable || existing?.routeNote || '')}</textarea>
+          </div>
+
+          ${kind === 'pass' ? `
+            <div>
+              <label class="font-bold text-[#6E5A4F] block mb-0.5">❌ 不適用範圍（選填）</label>
+              <textarea id="teNotApplicable" rows="2" placeholder="輸入不適用路線或限制..."
+                        class="w-full bg-white border border-[#DECBB3] rounded-xl px-2.5 py-1.5">${escapeHtml(existing?.notApplicable || '')}</textarea>
+            </div>
+          ` : ''}
+
+          <div>
+            <label class="font-extrabold text-[#4A3B32] block mb-0.5">📝 備註</label>
+            <textarea id="teNote" rows="2" placeholder="購票地點、兌換方式、有效期限等備註..."
+                      class="w-full bg-white border border-[#DECBB3] rounded-xl px-2.5 py-1.5">${escapeHtml(existing?.note || '')}</textarea>
+          </div>
+
+          <button type="button" onclick="saveTransitEditorItem('${kind}', ${itemId ? `'${itemId}'` : 'null'})"
+                  class="btn-cute w-full bg-[#FF9AA2] text-white py-2.5 text-xs font-extrabold">
+            💾 儲存並即時同步至所有裝置
+          </button>
+        </div>
+      `;
+      openModal(html);
+
+      // Attach clipboard paste listener for Print Screen screenshots
+      const rootEl = document.getElementById('transitEditorModalRoot');
+      if (rootEl) {
+        rootEl.addEventListener('paste', handleTransitEditorPasteEvent);
+      }
+      if (focusDriveInput) {
+        setTimeout(() => document.getElementById('teGoogleDriveLink')?.focus(), 100);
+      }
+    }
+
+    function updateTransitEditorPreviewBox(src) {
+      const wrap = document.getElementById('transitEditorPreviewWrap');
+      const img = document.getElementById('transitEditorPreviewImg');
+      if (!wrap || !img) return;
+      if (src) {
+        img.src = src;
+        wrap.classList.remove('hidden');
+      } else {
+        img.src = '';
+        wrap.classList.add('hidden');
+      }
+    }
+
+    function clearTransitEditorDraftImage() {
+      transitEditorDraftImage = '';
+      const driveVal = document.getElementById('teGoogleDriveLink')?.value || '';
+      updateTransitEditorPreviewBox(getGoogleDrivePreviewImgUrl(driveVal));
+    }
+
+    function onTransitDriveLinkInput(val) {
+      if (!transitEditorDraftImage) {
+        updateTransitEditorPreviewBox(getGoogleDrivePreviewImgUrl(val));
+      }
+    }
+
+    async function processIncomingTransitEditorDataUrl(rawDataUrl) {
+      const approxBytes = Math.round((rawDataUrl.length * 3) / 4);
+      const sizeKb = Math.round(approxBytes / 1024);
+
+      if (approxBytes > TRANSIT_MAX_SYNC_BYTES) {
+        showTransitFileTooLargeModal(
+          sizeKb,
+          async (shouldCompress) => {
+            transitEditorDraftImage = shouldCompress
+              ? await compressDataUrlImage(rawDataUrl, 1280, 0.72)
+              : rawDataUrl;
+            updateTransitEditorPreviewBox(transitEditorDraftImage);
+            showToast(shouldCompress ? '✅ 已自動壓縮圖片！' : '已載入原圖（僅存本機）');
+          },
+          () => {
+            document.getElementById('teGoogleDriveLink')?.focus();
+          }
+        );
+      } else {
+        transitEditorDraftImage = rawDataUrl;
+        updateTransitEditorPreviewBox(transitEditorDraftImage);
+        showToast('✅ 已載入圖片預覽！', 'success');
+      }
+    }
+
+    async function handleTransitEditorFileSelect(event) {
+      const file = event.target.files[0];
+      if (!file) return;
+      showToast('正在讀取檔案...');
+      try {
+        const rawDataUrl = await convertFileOrPdfToDataUrl(file);
+        await processIncomingTransitEditorDataUrl(rawDataUrl);
+      } catch (e) {
+        showToast('檔案讀取失敗，請改用圖片或 Google Drive 連結', 'error');
+      } finally {
+        event.target.value = '';
+      }
+    }
+
+    async function handleTransitEditorPasteEvent(e) {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (let i = 0; i < items.length; i++) {
+        if (items[i].type.indexOf('image') !== -1) {
+          e.preventDefault();
+          const blob = items[i].getAsFile();
+          if (!blob) return;
+          const rawDataUrl = await new Promise((resolve) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(reader.result);
+            reader.readAsDataURL(blob);
+          });
+          await processIncomingTransitEditorDataUrl(rawDataUrl);
+          break;
+        }
+      }
+    }
+
+    function saveTransitEditorItem(kind, itemId) {
+      const name = (document.getElementById('teName')?.value || '').trim();
+      if (!name) return showToast('請輸入 PASS 或交通路線名稱', 'error');
+
+      const adultPrice = (document.getElementById('teAdultPrice')?.value || '').trim();
+      const childPrice = (document.getElementById('teChildPrice')?.value || '').trim();
+      const seniorPrice = (document.getElementById('teSeniorPrice')?.value || '').trim();
+      const toddlerPrice = (document.getElementById('teToddlerPrice')?.value || '').trim();
+      const applicable = (document.getElementById('teApplicable')?.value || '').trim();
+      const notApplicable = (document.getElementById('teNotApplicable')?.value || '').trim();
+      const note = (document.getElementById('teNote')?.value || '').trim();
+      const url = (document.getElementById('teWebUrl')?.value || '').trim();
+      const googleDriveLink = (document.getElementById('teGoogleDriveLink')?.value || '').trim();
+
+      const combinedPriceSummary = formatTransitPricesDisplay({
+        adultPrice,
+        childPrice,
+        seniorPrice,
+        toddlerPrice
+      });
+
+      pushUndoSnapshot();
+      const trip = getCurrentTrip();
+
+      if (kind === 'pass') {
+        if (!trip.passes) trip.passes = [];
+        const existing = itemId ? trip.passes.find(x => x.id === itemId) : null;
+        if (existing) {
+          existing.name = name;
+          existing.adultPrice = adultPrice;
+          existing.childPrice = childPrice;
+          existing.seniorPrice = seniorPrice;
+          existing.toddlerPrice = toddlerPrice;
+          if (combinedPriceSummary) existing.price = combinedPriceSummary;
+          existing.applicable = applicable || existing.applicable;
+          existing.notApplicable = notApplicable;
+          existing.note = note;
+          existing.url = url;
+          existing.googleDriveLink = googleDriveLink;
+          existing.image = transitEditorDraftImage;
+        } else {
+          trip.passes.unshift({
+            id: `pass-${Date.now()}`,
+            name,
+            adultPrice,
+            childPrice,
+            seniorPrice,
+            toddlerPrice,
+            price: combinedPriceSummary || '請參考官網票價',
+            applicable: applicable || '指定區間適用',
+            notApplicable: notApplicable || '',
+            note,
+            url,
+            googleDriveLink,
+            image: transitEditorDraftImage || getGoogleDrivePreviewImgUrl(googleDriveLink) || makePassSvgDataUri(name, '自訂交通周遊券路線圖', '#FF6B6B', name)
+          });
+        }
+      } else {
+        if (!trip.networkMaps) trip.networkMaps = [];
+        const existing = itemId ? trip.networkMaps.find(x => x.id === itemId) : null;
+        if (existing) {
+          existing.name = name;
+          existing.adultPrice = adultPrice;
+          existing.childPrice = childPrice;
+          existing.seniorPrice = seniorPrice;
+          existing.toddlerPrice = toddlerPrice;
+          existing.price = combinedPriceSummary;
+          existing.applicable = applicable;
+          existing.routeNote = applicable || existing.routeNote;
+          existing.note = note;
+          existing.url = url;
+          existing.googleDriveLink = googleDriveLink;
+          existing.image = transitEditorDraftImage;
+        } else {
+          trip.networkMaps.unshift({
+            id: `net-${Date.now()}`,
+            name,
+            adultPrice,
+            childPrice,
+            seniorPrice,
+            toddlerPrice,
+            price: combinedPriceSummary,
+            applicable,
+            routeNote: applicable || '點擊圖片開啟路線圖或 Google Drive PDF',
+            note,
+            url,
+            googleDriveLink,
+            image: transitEditorDraftImage || getGoogleDrivePreviewImgUrl(googleDriveLink) || makePassSvgDataUri(name, '自訂交通路線圖', '#1971C2', name)
+          });
+        }
+      }
+
+      persistState();
+      closeModal();
+      renderCurrentPage();
+      showToast('已儲存交通路線圖設定並即時同步！🗺️', 'success');
+    }
+
+    function openAddPassModal() {
+      openTransitEditorModal('pass', null);
+    }
+
+    function deleteTransitPass(id) {
+      pushUndoSnapshot();
+      const trip = getCurrentTrip();
+      trip.passes = trip.passes.filter(p => p.id !== id);
+      persistState();
+      renderCurrentPage();
+      showToast('已刪除交通 Pass');
+    }
+
+    function openAddNetworkMapModal() {
+      openTransitEditorModal('map', null);
+    }
+
+    function deleteNetworkMap(id) {
+      pushUndoSnapshot();
+      const trip = getCurrentTrip();
+      trip.networkMaps = trip.networkMaps.filter(m => m.id !== id);
+      persistState();
+      renderCurrentPage();
+      showToast('已刪除路線圖');
+    }
+
+    /*************************************************************************
+     * PDF EXPORT & PRINT PREVIEW STATE
      *************************************************************************/
     let pdfExportState = {
       mode: 'SUMMARY',
-      fontScale: 100,
       marginPreset: '12',
-      customMarginMm: 12
+      customMarginMm: 12,
+      fontScale: 100
     };
 
     function getActivePdfMarginMm() {
       if (pdfExportState.marginPreset === 'custom') {
-        return Math.max(0, Math.min(40, Number(pdfExportState.customMarginMm) || 12));
+        return Number(pdfExportState.customMarginMm) || 12;
       }
       return Number(pdfExportState.marginPreset) || 12;
     }
@@ -6072,719 +7076,41 @@
     }
 
     function renderPage5TransitMaps(trip) {
-      const q = (trip.ui.transitSearchQuery || '').trim();
-      const resultsObj = buildTransitSectionsHtmlAndCount(trip);
+      const qRaw = (trip.ui.transitSearchQuery || '').trim();
+      const resultsObj = buildTransitSearchResultsHtmlAndCount(trip);
 
       return `
-        <div class="space-y-4">
-          <!-- Instant Transit & Pass Search Box + Quick Google Drive Excel Batch Import -->
-          <div class="notebook-card p-3 bg-gradient-to-r from-[#E0F2FE]/80 via-[#FFFDF9] to-[#FEF3C7]/80 space-y-2">
-            <div class="flex items-center justify-between gap-2 flex-wrap">
-              <label for="transitSearchBox" class="text-xs font-extrabold text-[#4A3B32] flex items-center gap-1.5">
-                <span>🔍 搜尋交通 Pass、票價或路線圖：</span>
-              </label>
-              <div class="flex items-center gap-1.5">
-                <span id="transitSearchHitBadge" class="${q ? '' : 'hidden'} text-[10px] font-extrabold text-amber-800 bg-amber-100 border border-amber-300 px-2 py-0.5 rounded-full">
-                  找到 ${resultsObj.matchCount} 項相符
-                </span>
-                <button type="button" onclick="openBatchImportTransitExcelModal()"
-                        class="btn-cute bg-emerald-600 text-white px-2.5 py-1 text-[10px] font-extrabold flex items-center gap-1">
-                  <i class="fa-solid fa-file-excel"></i> 匯入 Google Drive / Excel 路線表
-                </button>
-              </div>
+        <div class="space-y-3 text-xs">
+          <!-- Search Bar Card -->
+          <div class="notebook-card p-3 space-y-2 bg-gradient-to-r from-[#E3F6F5]/80 via-[#FFFDF9] to-[#FFF4D9]/80">
+            <div class="flex items-center justify-between gap-2">
+              <span class="font-extrabold text-[#4A3B32]">🔍 搜尋交通路線／站名／Pass（支援速成/倉頡選字）</span>
+              <span id="transitSearchHitBadge" class="${qRaw ? '' : 'hidden'} bg-amber-400 text-[#4A3B32] px-2 py-0.5 rounded-full text-[10px] font-extrabold">
+                找到 ${resultsObj.totalHits} 筆符合
+              </span>
             </div>
-            <div class="relative flex items-center">
-              <i class="fa-solid fa-magnifying-glass absolute left-3 text-[#9C8675] text-xs pointer-events-none"></i>
-              <input id="transitSearchBox"
-                     type="text"
-                     value="${escapeHtml(q)}"
-                     oncompositionstart="isTransitSearchComposing = true"
+            <div class="relative">
+              <i class="fa-solid fa-magnifying-glass absolute left-3 top-1/2 -translate-y-1/2 text-[#9C8675] text-xs"></i>
+              <input id="transitSearchBox" type="text"
+                     value="${escapeHtml(trip.ui.transitSearchQuery || '')}"
+                     oncompositionstart="isTransitSearchComposing = true;"
                      oncompositionend="isTransitSearchComposing = false; handleTransitSearchInput(this.value);"
-                     oninput="handleTransitSearchInput(this.value)"
-                     placeholder="輸入路線、站名或票券，例如：銀座線、山手線、Suica、箱根、河口湖..."
-                     class="w-full bg-white border-2 border-[#DECBB3] focus:border-[#F59E0B] rounded-xl pl-8 pr-8 py-2 text-xs font-bold text-[#4A3B32] outline-none transition" />
-              <button id="transitSearchClearBtn"
-                      type="button"
-                      onclick="clearTransitSearch()"
-                      title="清除搜尋"
-                      class="${q ? '' : 'hidden'} absolute right-2 text-gray-400 hover:text-rose-500 p-1">
-                <i class="fa-solid fa-circle-xmark text-sm"></i>
+                     oninput="handleTransitSearchInput(this.value);"
+                     placeholder="輸入路線或站名搜尋（如：山手線、銀座線、上野、Suica、小田急）..."
+                     class="w-full bg-white border-2 border-[#DECBB3] focus:border-[#0284C7] rounded-xl pl-8 pr-8 py-2 text-xs font-extrabold text-[#4A3B32] outline-none" />
+              <button id="transitSearchClearBtn" type="button" onclick="clearTransitSearch()" title="清除搜尋"
+                      class="${qRaw ? '' : 'hidden'} absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 hover:text-rose-500 text-xs">
+                <i class="fa-solid fa-circle-xmark"></i>
               </button>
             </div>
           </div>
 
-          <!-- Dynamic Transit Search Results Container -->
-          <div id="transitSearchResultsContainer" class="space-y-4">
+          <!-- Isolated Search Results Container -->
+          <div id="transitSearchResultsContainer" class="space-y-3">
             ${resultsObj.html}
           </div>
         </div>
       `;
-    }
-
-    /* (a) 上載網頁 Modal */
-    function openUploadWebUrlModal(kind, id) {
-      const trip = getCurrentTrip();
-      const list = kind === 'PASS' ? trip.passes : trip.networkMaps;
-      const target = list.find(x => x.id === id);
-      if (!target) return;
-
-      const html = `
-        <div class="space-y-3 text-xs">
-          <div class="flex items-center justify-between border-b border-[#EADBC8] pb-2">
-            <h3 class="text-sm font-extrabold text-[#4A3B32]">🌐 上載網頁連結 — ${escapeHtml(target.name)}</h3>
-            <button onclick="closeModal()" class="text-[#7D685A] p-1"><i class="fa-solid fa-xmark text-lg"></i></button>
-          </div>
-          <p class="text-[11px] text-[#5C493E]">輸入官方網頁或路線圖 URL，儲存後可於視窗內直接預覽或新分頁開啟：</p>
-          <div>
-            <label class="font-bold block mb-1">網址 URL</label>
-            <input id="transitWebUrlInput" type="url" value="${escapeHtml(target.url || '')}" placeholder="https://..."
-                   class="w-full bg-white border-2 border-sky-300 rounded-xl px-2.5 py-2 text-xs font-bold" />
-          </div>
-          <div class="grid grid-cols-2 gap-2">
-            <button type="button" onclick="saveTransitWebUrl('${kind}', '${id}', false)"
-                    class="btn-cute bg-[#4A3B32] text-white py-2 text-xs font-extrabold">
-              💾 儲存網址
-            </button>
-            <button type="button" onclick="saveTransitWebUrl('${kind}', '${id}', true)"
-                    class="btn-cute bg-sky-600 text-white py-2 text-xs font-extrabold">
-              🌐 儲存並立即預覽
-            </button>
-          </div>
-        </div>
-      `;
-      openModal(html);
-    }
-
-    function saveTransitWebUrl(kind, id, openPreviewNow = false) {
-      const urlVal = (document.getElementById('transitWebUrlInput')?.value || '').trim();
-      if (!urlVal) return showToast('請輸入網頁 URL', 'error');
-
-      pushUndoSnapshot();
-      const trip = getCurrentTrip();
-      const list = kind === 'PASS' ? trip.passes : trip.networkMaps;
-      const target = list.find(x => x.id === id);
-      if (!target) return;
-
-      target.url = urlVal;
-      persistState();
-      closeModal();
-      renderCurrentPage();
-      showToast('已更新網頁連結 🌐', 'success');
-
-      if (openPreviewNow) {
-        openUrlPreviewModal(target.name, encodeURIComponent(urlVal), true);
-      }
-    }
-
-    /* (c) 上載 Google Drive 內 Excel Link + Excel 解析匯入 Modal */
-    function openUploadDriveExcelModal(kind, id) {
-      const trip = getCurrentTrip();
-      const list = kind === 'PASS' ? trip.passes : trip.networkMaps;
-      const target = list.find(x => x.id === id);
-      if (!target) return;
-
-      const html = `
-        <div class="space-y-3 text-xs">
-          <div class="flex items-center justify-between border-b border-[#EADBC8] pb-2">
-            <h3 class="text-sm font-extrabold text-[#4A3B32]">📊 上載 Google Drive 內 Excel Link</h3>
-            <button onclick="closeModal()" class="text-[#7D685A] p-1"><i class="fa-solid fa-xmark text-lg"></i></button>
-          </div>
-          <div class="bg-emerald-50 border border-emerald-200 rounded-2xl p-2.5 space-y-1 text-[11px] text-emerald-950">
-            <div class="font-extrabold">項目：${escapeHtml(target.name)}</div>
-            <div>貼上 Google Drive / Google Sheets 分享連結（如 <code>https://docs.google.com/spreadsheets/d/...</code> 或 <code>drive.google.com</code>），系統將自動轉換為可嵌入預覽及開啟的連結並儲存於卡片中。</div>
-          </div>
-
-          <div>
-            <label class="font-bold block mb-1">Google Drive / Google Sheets 分享連結</label>
-            <input id="transitDriveLinkInput" type="url" value="${escapeHtml(target.driveExcelUrl || '')}"
-                   placeholder="https://docs.google.com/spreadsheets/d/..."
-                   class="w-full bg-white border-2 border-emerald-300 rounded-xl px-2.5 py-2 text-xs font-bold" />
-          </div>
-
-          <div class="grid grid-cols-2 gap-2">
-            <button type="button" onclick="saveTransitDriveLink('${kind}', '${id}', false)"
-                    class="btn-cute bg-[#4A3B32] text-white py-2 text-xs font-extrabold">
-              💾 儲存 Drive 連結
-            </button>
-            <button type="button" onclick="saveTransitDriveLink('${kind}', '${id}', true)"
-                    class="btn-cute bg-emerald-600 text-white py-2 text-xs font-extrabold">
-              📊 儲存並嵌入預覽
-            </button>
-          </div>
-
-          <div class="pt-2 border-t border-dashed border-[#DECBB3] space-y-1.5">
-            <div class="font-extrabold text-[#4A3B32]">或直接上傳本機 Excel (.xlsx/.xls/.csv) 自動填入此卡片欄位：</div>
-            <label class="btn-cute cursor-pointer w-full bg-[#FFF4D9] border border-[#F3D19E] text-[#6E4E1E] py-2 text-xs font-extrabold flex items-center justify-center gap-1.5">
-              <i class="fa-solid fa-file-excel text-emerald-700"></i> 選擇 Excel 檔案解析填入（名稱/大人/小朋友/長者/幼童/備註/網址/適用性）
-              <input type="file" accept=".xlsx,.xls,.csv" class="hidden" onchange="handleSingleTransitExcelParse(event, '${kind}', '${id}')" />
-            </label>
-          </div>
-        </div>
-      `;
-      openModal(html);
-    }
-
-    function saveTransitDriveLink(kind, id, openPreviewNow = false) {
-      const rawLink = (document.getElementById('transitDriveLinkInput')?.value || '').trim();
-      if (!rawLink) return showToast('請輸入 Google Drive 連結', 'error');
-
-      pushUndoSnapshot();
-      const trip = getCurrentTrip();
-      const list = kind === 'PASS' ? trip.passes : trip.networkMaps;
-      const target = list.find(x => x.id === id);
-      if (!target) return;
-
-      target.driveExcelUrl = rawLink;
-      persistState();
-      closeModal();
-      renderCurrentPage();
-      showToast('已儲存 Google Drive Excel 連結 📊', 'success');
-
-      if (openPreviewNow) {
-        const previewUrl = convertGoogleDriveLinkToPreview(rawLink);
-        openUrlPreviewModal(`${target.name} - Google Drive Excel`, encodeURIComponent(previewUrl), true);
-      }
-    }
-
-    function parseTransitExcelRow(row) {
-      const name = String(row['PASS / 交通路線名稱'] || row['PASS/交通路線名稱'] || row['名稱'] || row['PASS名稱'] || row['路線名稱'] || row['內容'] || '').trim();
-      const adultPrice = String(row['大人費用'] || row['大人'] || row['大人單價'] || '').trim();
-      const childPrice = String(row['小朋友費用'] || row['小童費用'] || row['小朋友'] || row['小童單價'] || '').trim();
-      const seniorPrice = String(row['長者費用'] || row['長者'] || row['長者單價'] || '').trim();
-      const toddlerPrice = String(row['幼童費用'] || row['幼童'] || row['幼童單價'] || '').trim();
-      const note = String(row['備註'] || '').trim();
-      const url = String(row['網址'] || row['相關網址'] || '').trim();
-      const driveExcelUrl = String(row['Google Drive連結'] || row['Drive連結'] || '').trim();
-      const applicable = String(row['適用性'] || row['適用路線'] || row['適用範圍'] || '').trim();
-      const notApplicable = String(row['不適用範圍'] || row['不適用'] || '').trim();
-
-      const priceParts = [];
-      if (adultPrice) priceParts.push(`大人 ${adultPrice}`);
-      if (childPrice) priceParts.push(`小朋友 ${childPrice}`);
-      if (seniorPrice) priceParts.push(`長者 ${seniorPrice}`);
-      if (toddlerPrice) priceParts.push(`幼童 ${toddlerPrice}`);
-
-      return {
-        name,
-        adultPrice,
-        childPrice,
-        seniorPrice,
-        toddlerPrice,
-        price: priceParts.join(' / '),
-        note,
-        url,
-        driveExcelUrl,
-        applicable,
-        notApplicable
-      };
-    }
-
-    function handleSingleTransitExcelParse(event, kind, id) {
-      const file = event.target.files[0];
-      if (!file) return;
-      const reader = new FileReader();
-      reader.onload = (e) => {
-        try {
-          const wb = XLSX.read(new Uint8Array(e.target.result), { type: 'array' });
-          const rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { defval: '' });
-          if (!rows || rows.length === 0) return showToast('Excel 內無有效資料列', 'error');
-
-          const parsed = parseTransitExcelRow(rows[0]);
-          pushUndoSnapshot();
-          const trip = getCurrentTrip();
-          const list = kind === 'PASS' ? trip.passes : trip.networkMaps;
-          const target = list.find(x => x.id === id);
-          if (!target) return;
-
-          if (parsed.name) target.name = parsed.name;
-          if (parsed.adultPrice) target.adultPrice = parsed.adultPrice;
-          if (parsed.childPrice) target.childPrice = parsed.childPrice;
-          if (parsed.seniorPrice) target.seniorPrice = parsed.seniorPrice;
-          if (parsed.toddlerPrice) target.toddlerPrice = parsed.toddlerPrice;
-          if (parsed.price) target.price = parsed.price;
-          if (parsed.note) {
-            if (kind === 'PASS') target.note = parsed.note;
-            else target.routeNote = parsed.note;
-          }
-          if (parsed.url) target.url = parsed.url;
-          if (parsed.driveExcelUrl) target.driveExcelUrl = parsed.driveExcelUrl;
-          if (parsed.applicable) target.applicable = parsed.applicable;
-          if (parsed.notApplicable) target.notApplicable = parsed.notApplicable;
-
-          persistState();
-          closeModal();
-          renderCurrentPage();
-          showToast('已從 Excel 解析並填入卡片資料！📊', 'success');
-        } catch (err) {
-          console.error(err);
-          showToast('解析 Excel 失敗，請確認格式', 'error');
-        } finally {
-          event.target.value = '';
-        }
-      };
-      reader.readAsArrayBuffer(file);
-    }
-
-    function openBatchImportTransitExcelModal() {
-      const html = `
-        <div class="space-y-3 text-xs">
-          <div class="flex items-center justify-between border-b border-[#EADBC8] pb-2">
-            <h3 class="text-sm font-extrabold text-[#4A3B32]">📊 批次匯入交通 Pass / 路線圖 Excel</h3>
-            <button onclick="closeModal()" class="text-[#7D685A] p-1"><i class="fa-solid fa-xmark text-lg"></i></button>
-          </div>
-          <p class="text-[11px] text-[#5C493E]">
-            支援欄位：<b>名稱、大人費用、小朋友費用、長者費用、幼童費用、備註、網址、Google Drive連結、適用性、不適用範圍</b>。
-          </p>
-          <div class="grid grid-cols-1 gap-2">
-            <label class="btn-cute cursor-pointer w-full bg-emerald-600 text-white py-2.5 text-xs font-extrabold flex items-center justify-center gap-1.5">
-              <i class="fa-solid fa-file-excel"></i> 選擇 Excel 檔案匯入至「交通 Pass」
-              <input type="file" accept=".xlsx,.xls,.csv" class="hidden" onchange="handleBatchImportTransitExcel(event, 'PASS')" />
-            </label>
-            <label class="btn-cute cursor-pointer w-full bg-sky-600 text-white py-2.5 text-xs font-extrabold flex items-center justify-center gap-1.5">
-              <i class="fa-solid fa-map"></i> 選擇 Excel 檔案匯入至「鐵道路線圖」
-              <input type="file" accept=".xlsx,.xls,.csv" class="hidden" onchange="handleBatchImportTransitExcel(event, 'MAP')" />
-            </label>
-          </div>
-        </div>
-      `;
-      openModal(html);
-    }
-
-    function handleBatchImportTransitExcel(event, kind) {
-      const file = event.target.files[0];
-      if (!file) return;
-      const reader = new FileReader();
-      reader.onload = (e) => {
-        try {
-          const wb = XLSX.read(new Uint8Array(e.target.result), { type: 'array' });
-          const rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { defval: '' });
-          if (!rows || rows.length === 0) return showToast('Excel 內無資料列', 'error');
-
-          pushUndoSnapshot();
-          const trip = getCurrentTrip();
-          const targetList = kind === 'PASS' ? trip.passes : trip.networkMaps;
-          let added = 0;
-
-          rows.forEach((row, idx) => {
-            const p = parseTransitExcelRow(row);
-            if (!p.name) return;
-            targetList.push({
-              id: `${kind.toLowerCase()}-${Date.now()}-${idx}`,
-              name: p.name,
-              price: p.price,
-              adultPrice: p.adultPrice,
-              childPrice: p.childPrice,
-              seniorPrice: p.seniorPrice,
-              toddlerPrice: p.toddlerPrice,
-              note: kind === 'PASS' ? p.note : '',
-              routeNote: kind === 'MAP' ? p.note : '',
-              url: p.url,
-              driveExcelUrl: p.driveExcelUrl,
-              applicable: p.applicable,
-              notApplicable: p.notApplicable,
-              image: makePassSvgDataUri(p.name, p.note || '自訂交通路線資料', kind === 'PASS' ? '#00A7E1' : '#3B5BDB', p.applicable || p.name)
-            });
-            added++;
-          });
-
-          persistState();
-          closeModal();
-          renderCurrentPage();
-          showToast(`成功匯入 ${added} 筆交通資料！🎉`, 'success');
-        } catch (err) {
-          console.error(err);
-          showToast('批次匯入失敗', 'error');
-        } finally {
-          event.target.value = '';
-        }
-      };
-      reader.readAsArrayBuffer(file);
-    }
-
-    /* (b) 上載檔案（圖片或 PDF 第一頁縮圖，含 1.5MB 容量檢查提示） */
-    async function handleTransitFileUpload(event, kind, id) {
-      const file = event.target.files[0];
-      if (!file) return;
-
-      if (file.size > MAX_TRANSIT_FILE_BYTES) {
-        event.target.value = '';
-        openModal(`
-          <div class="space-y-3 text-xs">
-            <div class="flex items-center justify-between border-b border-[#EADBC8] pb-2">
-              <h3 class="text-sm font-extrabold text-rose-700">⚠️ 檔案容量過大提示</h3>
-              <button onclick="closeModal()" class="text-[#7D685A] p-1"><i class="fa-solid fa-xmark text-lg"></i></button>
-            </div>
-            <div class="bg-rose-50 border border-rose-200 rounded-2xl p-3 text-rose-950 space-y-1">
-              <div class="font-extrabold">您選擇的檔案大小為 ${(file.size / (1024 * 1024)).toFixed(2)} MB</div>
-              <div>為確保離線手帳儲存與雲端同步流暢，單張路線圖檔案請控制在 <b>1.5 MB</b> 以內，或改用「🌐 上載網頁」／「📊 Drive Excel」連結。</div>
-            </div>
-            <button onclick="closeModal()" class="btn-cute w-full bg-[#4A3B32] text-white py-2 text-xs font-extrabold">我知道了</button>
-          </div>
-        `);
-        return;
-      }
-
-      try {
-        let dataUrl = '';
-        if (file.type === 'application/pdf' && typeof pdfjsLib !== 'undefined') {
-          showToast('正在轉換 PDF 第 1 頁為路線圖縮圖...');
-          const arrayBuffer = await file.arrayBuffer();
-          const pdf = await pdfjsLib.getDocument({ data: arrayBuffer }).promise;
-          const page = await pdf.getPage(1);
-          const viewport = page.getViewport({ scale: 1.5 });
-          const canvas = document.createElement('canvas');
-          canvas.width = viewport.width;
-          canvas.height = viewport.height;
-          await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
-          dataUrl = canvas.toDataURL('image/jpeg', 0.85);
-        } else {
-          dataUrl = await new Promise((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onload = () => resolve(reader.result);
-            reader.onerror = reject;
-            reader.readAsDataURL(file);
-          });
-        }
-
-        pushUndoSnapshot();
-        const trip = getCurrentTrip();
-        const list = kind === 'PASS' ? trip.passes : trip.networkMaps;
-        const target = list.find(x => x.id === id);
-        if (target && dataUrl) {
-          target.image = dataUrl;
-          persistState();
-          renderCurrentPage();
-          showToast('已更新路線圖檔案！🖼️', 'success');
-        }
-      } catch (err) {
-        console.error(err);
-        showToast('讀取檔案失敗', 'error');
-      } finally {
-        event.target.value = '';
-      }
-    }
-
-    function openAddTransitEntryModal(kind) {
-      openTransitFormModal(kind, null);
-    }
-
-    function openEditTransitEntryModal(kind, id) {
-      openTransitFormModal(kind, id);
-    }
-
-    function openTransitFormModal(kind, id = null) {
-      const trip = getCurrentTrip();
-      const list = kind === 'PASS' ? trip.passes : trip.networkMaps;
-      const existing = id ? list.find(x => x.id === id) : null;
-      const isPass = kind === 'PASS';
-
-      const html = `
-        <div class="space-y-3 text-xs">
-          <div class="flex items-center justify-between border-b border-[#EADBC8] pb-2">
-            <h3 class="text-sm font-extrabold text-[#4A3B32]">${existing ? '✏️ 編輯' : '➕ 新增'}${isPass ? '交通 Pass' : '鐵道・地鐵路線圖'}</h3>
-            <button onclick="closeModal()" class="text-[#7D685A] p-1"><i class="fa-solid fa-xmark text-lg"></i></button>
-          </div>
-          <div class="space-y-2">
-            <div>
-              <label class="font-bold block mb-0.5">名稱 *</label>
-              <input id="trName" type="text" value="${escapeHtml(existing?.name || '')}" placeholder="例如：Tokyo Subway Ticket 72小時券" class="w-full bg-white border border-[#DECBB3] rounded-xl px-2.5 py-1.5 font-extrabold" />
-            </div>
-            <div class="grid grid-cols-2 gap-1.5">
-              <div>
-                <label class="font-bold block mb-0.5">大人費用</label>
-                <input id="trAdult" type="text" value="${escapeHtml(existing?.adultPrice || '')}" placeholder="如: 1,500 JPY" class="w-full bg-white border border-[#DECBB3] rounded-xl px-2 py-1.5" />
-              </div>
-              <div>
-                <label class="font-bold block mb-0.5">小朋友費用</label>
-                <input id="trChild" type="text" value="${escapeHtml(existing?.childPrice || '')}" placeholder="如: 750 JPY" class="w-full bg-white border border-[#DECBB3] rounded-xl px-2 py-1.5" />
-              </div>
-              <div>
-                <label class="font-bold block mb-0.5">長者費用</label>
-                <input id="trSenior" type="text" value="${escapeHtml(existing?.seniorPrice || '')}" placeholder="如: 1,500 JPY" class="w-full bg-white border border-[#DECBB3] rounded-xl px-2 py-1.5" />
-              </div>
-              <div>
-                <label class="font-bold block mb-0.5">幼童費用</label>
-                <input id="trToddler" type="text" value="${escapeHtml(existing?.toddlerPrice || '')}" placeholder="如: 免費" class="w-full bg-white border border-[#DECBB3] rounded-xl px-2 py-1.5" />
-              </div>
-            </div>
-            <div>
-              <label class="font-bold block mb-0.5">官方網址</label>
-              <input id="trUrl" type="url" value="${escapeHtml(existing?.url || '')}" placeholder="https://..." class="w-full bg-white border border-[#DECBB3] rounded-xl px-2.5 py-1.5" />
-            </div>
-            <div>
-              <label class="font-bold block mb-0.5">Google Drive Excel 連結 (選填)</label>
-              <input id="trDriveUrl" type="url" value="${escapeHtml(existing?.driveExcelUrl || '')}" placeholder="https://docs.google.com/spreadsheets/d/..." class="w-full bg-white border border-[#DECBB3] rounded-xl px-2.5 py-1.5" />
-            </div>
-            <div>
-              <label class="font-bold block mb-0.5">備註</label>
-              <input id="trNote" type="text" value="${escapeHtml(isPass ? (existing?.note || '') : (existing?.routeNote || ''))}" placeholder="購票方式或使用提醒" class="w-full bg-white border border-[#DECBB3] rounded-xl px-2.5 py-1.5" />
-            </div>
-            <div>
-              <label class="font-bold block mb-0.5">✅ 適用路線 / 範圍</label>
-              <textarea id="trApplicable" rows="2" class="w-full bg-white border border-[#DECBB3] rounded-xl px-2.5 py-1.5">${escapeHtml(existing?.applicable || '')}</textarea>
-            </div>
-            <div>
-              <label class="font-bold block mb-0.5">❌ 不適用範圍</label>
-              <textarea id="trNotApplicable" rows="2" class="w-full bg-white border border-[#DECBB3] rounded-xl px-2.5 py-1.5">${escapeHtml(existing?.notApplicable || '')}</textarea>
-            </div>
-            <button type="button" onclick="saveTransitFormEntry('${kind}', '${id || ''}')" class="btn-cute w-full bg-[#FF9AA2] text-white py-2.5 text-xs font-extrabold">
-              💾 儲存交通資料
-            </button>
-          </div>
-        </div>
-      `;
-      openModal(html);
-    }
-
-    function saveTransitFormEntry(kind, id) {
-      const name = document.getElementById('trName').value.trim();
-      if (!name) return showToast('請輸入名稱', 'error');
-
-      pushUndoSnapshot();
-      const trip = getCurrentTrip();
-      const list = kind === 'PASS' ? trip.passes : trip.networkMaps;
-      const adultPrice = document.getElementById('trAdult').value.trim();
-      const childPrice = document.getElementById('trChild').value.trim();
-      const seniorPrice = document.getElementById('trSenior').value.trim();
-      const toddlerPrice = document.getElementById('trToddler').value.trim();
-      const url = document.getElementById('trUrl').value.trim();
-      const driveExcelUrl = document.getElementById('trDriveUrl').value.trim();
-      const noteVal = document.getElementById('trNote').value.trim();
-      const applicable = document.getElementById('trApplicable').value.trim();
-      const notApplicable = document.getElementById('trNotApplicable').value.trim();
-
-      const priceParts = [];
-      if (adultPrice) priceParts.push(`大人 ${adultPrice}`);
-      if (childPrice) priceParts.push(`小朋友 ${childPrice}`);
-      if (seniorPrice) priceParts.push(`長者 ${seniorPrice}`);
-      if (toddlerPrice) priceParts.push(`幼童 ${toddlerPrice}`);
-
-      if (id) {
-        const target = list.find(x => x.id === id);
-        if (target) {
-          target.name = name;
-          target.adultPrice = adultPrice;
-          target.childPrice = childPrice;
-          target.seniorPrice = seniorPrice;
-          target.toddlerPrice = toddlerPrice;
-          target.price = priceParts.join(' / ');
-          target.url = url;
-          target.driveExcelUrl = driveExcelUrl;
-          if (kind === 'PASS') target.note = noteVal;
-          else target.routeNote = noteVal;
-          target.applicable = applicable;
-          target.notApplicable = notApplicable;
-        }
-      } else {
-        list.push({
-          id: `${kind.toLowerCase()}-${Date.now()}`,
-          name,
-          adultPrice,
-          childPrice,
-          seniorPrice,
-          toddlerPrice,
-          price: priceParts.join(' / '),
-          url,
-          driveExcelUrl,
-          note: kind === 'PASS' ? noteVal : '',
-          routeNote: kind === 'MAP' ? noteVal : '',
-          applicable,
-          notApplicable,
-          image: makePassSvgDataUri(name, noteVal || '自訂路線圖', kind === 'PASS' ? '#00A7E1' : '#3B5BDB', applicable || name)
-        });
-      }
-
-      persistState();
-      closeModal();
-      renderCurrentPage();
-      showToast('已儲存交通路線圖資料！🚇', 'success');
-    }
-
-    function deleteTransitItem(kind, id) {
-      pushUndoSnapshot();
-      const trip = getCurrentTrip();
-      if (kind === 'PASS') {
-        trip.passes = trip.passes.filter(x => x.id !== id);
-      } else {
-        trip.networkMaps = trip.networkMaps.filter(x => x.id !== id);
-      }
-      persistState();
-      renderCurrentPage();
-      showToast('已刪除該項目 🗑️');
-    }
-
-    /*************************************************************************
-     * 18. SHARED MODALS: NEW ITINERARY FORM & IN-APP URL PREVIEW MODAL
-     *************************************************************************/
-    function openItemFormModal(existingId = null, defaultDate = '', defaultStart = '10:00') {
-      if (existingId) {
-        openEditAndBackupModal(existingId);
-        return;
-      }
-      const trip = getCurrentTrip();
-      const dates = getAllAvailableDates(trip);
-      const effCur = getEffectiveTripCurrency(trip);
-      const knownRegions = getKnownRegionsList(trip);
-
-      const html = `
-        <div class="space-y-3 text-xs">
-          <div class="flex items-center justify-between border-b border-[#EADBC8] pb-2">
-            <h3 class="text-sm font-extrabold text-[#4A3B32]">➕ 新增行程方格（完整 15 欄）</h3>
-            <button onclick="closeModal()" class="text-[#7D685A] p-1"><i class="fa-solid fa-xmark text-lg"></i></button>
-          </div>
-
-          <div class="space-y-2">
-            <div class="grid grid-cols-2 gap-1.5">
-              <div>
-                <label class="font-bold block mb-0.5">類別</label>
-                <select id="newCat" class="w-full bg-white border border-[#DECBB3] rounded-xl px-2 py-1.5 font-bold">
-                  ${Object.keys(CATEGORY_STYLES).map(c => `<option value="${c}">${CATEGORY_STYLES[c].icon} ${c}</option>`).join('')}
-                </select>
-              </div>
-              <div>
-                <label class="font-bold block mb-0.5">地區</label>
-                <select id="newRegionSelect" onchange="handleModalRegionSelectChange('newRegionSelect', 'newRegionCustom')"
-                        class="w-full bg-white border border-[#DECBB3] rounded-xl px-2 py-1.5 font-bold text-[#4A3B32]">
-                  ${knownRegions.map(r => `<option value="${escapeHtml(r)}">📍 ${escapeHtml(r)}</option>`).join('')}
-                  <option value="__OTHER__" ${knownRegions.length === 0 ? 'selected' : ''}>✏️ 其他（手寫）</option>
-                </select>
-                <input id="newRegionCustom" type="text" placeholder="手寫輸入地區 (如: 澀谷)"
-                       class="${knownRegions.length === 0 ? '' : 'hidden'} mt-1 w-full bg-amber-50 border border-amber-400 rounded-xl px-2.5 py-1.5 font-bold text-xs" />
-              </div>
-            </div>
-
-            <div>
-              <label class="font-bold block mb-0.5">行程內容 *</label>
-              <input id="newContent" type="text" placeholder="例如：SHIBUYA SKY 展望台" class="w-full bg-white border border-[#DECBB3] rounded-xl px-2.5 py-1.5 font-extrabold" />
-            </div>
-
-            <div class="grid grid-cols-2 gap-1.5">
-              <div>
-                <label class="font-bold block mb-0.5">大人單價</label>
-                <input id="newAdultPrice" type="number" placeholder="0" class="w-full bg-white border border-[#DECBB3] rounded-xl px-2 py-1.5 font-bold" />
-              </div>
-              <div>
-                <label class="font-bold block mb-0.5">小童單價</label>
-                <input id="newChildPrice" type="number" placeholder="0" class="w-full bg-white border border-[#DECBB3] rounded-xl px-2 py-1.5 font-bold" />
-              </div>
-              <div>
-                <label class="font-bold block mb-0.5">幼童單價</label>
-                <input id="newToddlerPrice" type="number" placeholder="0" class="w-full bg-white border border-[#DECBB3] rounded-xl px-2 py-1.5 font-bold" />
-              </div>
-              <div>
-                <label class="font-bold block mb-0.5">長者單價</label>
-                <input id="newSeniorPrice" type="number" placeholder="0" class="w-full bg-white border border-[#DECBB3] rounded-xl px-2 py-1.5 font-bold" />
-              </div>
-            </div>
-
-            <div class="grid grid-cols-2 gap-1.5">
-              <div>
-                <label class="font-bold block mb-0.5">貨幣類別</label>
-                <select id="newCurrency" onchange="document.getElementById('newOtherCurRow').classList.toggle('hidden', this.value !== 'OTHER')"
-                        class="w-full bg-white border border-[#DECBB3] rounded-xl px-1.5 py-1.5 font-bold">
-                  ${buildCurrencyOptionsHtml(effCur, trip.meta.customRatesMap)}
-                </select>
-              </div>
-              <div>
-                <label class="font-bold block mb-0.5">排程日期（留空則僅存地區庫）</label>
-                <select id="newDate" class="w-full bg-white border border-[#DECBB3] rounded-xl px-2 py-1.5 font-bold">
-                  <option value="" ${!defaultDate ? 'selected' : ''}>-- 不排程（存地區庫）--</option>
-                  ${dates.map((d, idx) => `<option value="${d}" ${d === defaultDate ? 'selected' : ''}>Day ${idx + 1} - ${d}</option>`).join('')}
-                </select>
-              </div>
-            </div>
-
-            <div id="newOtherCurRow" class="hidden grid grid-cols-2 gap-2 bg-amber-50 p-2 rounded-xl border border-amber-300">
-              <div>
-                <label class="text-[10px] font-extrabold text-amber-900 block mb-0.5">自訂貨幣代碼 (如: SGD)</label>
-                <input id="newOtherCurCode" type="text" maxlength="6" placeholder="輸入貨幣代碼" class="w-full bg-white border border-amber-300 rounded-lg px-2 py-1 font-extrabold uppercase" />
-              </div>
-              <div>
-                <label class="text-[10px] font-extrabold text-amber-900 block mb-0.5">手動匯率 (對 HKD)</label>
-                <input id="newOtherCurRate" type="number" step="0.0001" value="1.0" class="w-full bg-white border border-amber-300 rounded-lg px-2 py-1 font-extrabold text-right" />
-              </div>
-            </div>
-
-            <div class="grid grid-cols-2 gap-1.5">
-              <div>
-                <label class="font-bold block mb-0.5">開始時間</label>
-                <input id="newStart" type="time" value="${defaultDate ? defaultStart : ''}" class="w-full bg-white border border-[#DECBB3] rounded-xl px-2 py-1.5" />
-              </div>
-              <div>
-                <label class="font-bold block mb-0.5">完結時間</label>
-                <input id="newEnd" type="time" value="" class="w-full bg-white border border-[#DECBB3] rounded-xl px-2 py-1.5" />
-              </div>
-            </div>
-
-            <div>
-              <label class="font-bold block mb-0.5">地址</label>
-              <input id="newAddress" type="text" placeholder="地點或完整地址" class="w-full bg-white border border-[#DECBB3] rounded-xl px-2.5 py-1.5" />
-            </div>
-
-            <div>
-              <label class="font-bold block mb-0.5">相關網址</label>
-              <input id="newUrl" type="url" placeholder="https://..." class="w-full bg-white border border-[#DECBB3] rounded-xl px-2.5 py-1.5" />
-            </div>
-
-            <div>
-              <label class="font-bold block mb-0.5">交通（如：（JR）澀谷站步行3分鐘;(地鐵)銀座線澀谷站）</label>
-              <input id="newTransit" type="text" placeholder="輸入交通方式與站名" class="w-full bg-white border border-[#DECBB3] rounded-xl px-2.5 py-1.5" />
-            </div>
-
-            <div>
-              <label class="font-bold block mb-0.5">備註</label>
-              <textarea id="newNote" rows="2" placeholder="門票預約、注意事項等" class="w-full bg-white border border-[#DECBB3] rounded-xl px-2.5 py-1.5"></textarea>
-            </div>
-
-            <button type="button" onclick="submitNewItineraryItem()" class="btn-cute w-full bg-[#FF9AA2] text-white py-2.5 text-xs font-extrabold">
-              ✨ 確認新增
-            </button>
-          </div>
-        </div>
-      `;
-      openModal(html);
-    }
-
-    function openUrlPreviewModal(title, urlEnc, isExplicitUrl = true) {
-      const url = decodeURIComponent(urlEnc || '').trim();
-      if (!url) return showToast('尚無網址可預覽', 'error');
-
-      const html = `
-        <div class="space-y-3 text-xs">
-          <div class="flex items-center justify-between border-b border-[#EADBC8] pb-2">
-            <div class="min-w-0 pr-2">
-              <h3 class="text-sm font-extrabold text-[#4A3B32] truncate">🌐 ${escapeHtml(title)}</h3>
-              <div class="text-[10px] text-[#7D685A] truncate">${escapeHtml(url)}</div>
-            </div>
-            <button onclick="closeModal()" class="text-[#7D685A] p-1 shrink-0"><i class="fa-solid fa-xmark text-lg"></i></button>
-          </div>
-
-          ${!isExplicitUrl ? `
-            <div class="bg-amber-50 border border-amber-300 rounded-xl p-2 text-[11px] text-amber-900">
-              💡 此項目尚未填寫專屬網址，已自動為您帶入關鍵字搜尋連結。
-            </div>
-          ` : ''}
-
-          <div class="rounded-2xl overflow-hidden border-2 border-[#EADBC8] bg-gray-100 h-72 relative">
-            <iframe src="${escapeHtml(url)}" class="w-full h-full border-0" loading="lazy" referrerpolicy="no-referrer"></iframe>
-          </div>
-
-          <div class="text-[10px] text-[#7D685A] text-center">
-            ※ 若部分官方網站限制內嵌預覽（顯示空白），請點擊下方按鈕於新分頁直接開啟。
-          </div>
-
-          <div class="grid grid-cols-2 gap-2">
-            <a href="${escapeHtml(url)}" target="_blank" rel="noopener"
-               class="btn-cute bg-sky-600 text-white py-2.5 text-xs font-extrabold flex items-center justify-center gap-1.5">
-              <i class="fa-solid fa-arrow-up-right-from-square"></i> 新分頁開啟網頁
-            </a>
-            <button onclick="closeModal()" class="btn-cute bg-white border border-[#DECBB3] text-[#4A3B32] py-2.5 text-xs font-extrabold">
-              關閉視窗
-            </button>
-          </div>
-        </div>
-      `;
-      openModal(html);
     }
 
     // Boot Application
